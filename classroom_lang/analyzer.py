@@ -1,144 +1,238 @@
-"""Classroom EN/VI Language Timeline Analyzer (Diarization-Free).
+"""Classroom EN/VI Language Timeline Analyzer (Acoustic LID, Denoised, Speech-Only, Whisper Turbo).
 
 Architecture:
-    Audio
+    Audio (data.audio_preprocess.load_waveform: 16kHz mono + 85Hz highpass)
       ↓
-    Whisper (openai/whisper-large-v3-turbo, word-level timestamps)
+    Audio Denoise (speaker_diarize.denoise.denoise_with_deepfilternet)
       ↓
-    Transcript + Word Timestamps
+    Speech-Only Gate (speaker_diarize.segmentation.RmsVad + voice-band spectral filter)
       ↓
-    Lingua (EN / VI) — https://github.com/pemistahl/lingua-py
+    Chunk Slicing (<= 20s verified speech chunks)
       ↓
-    Gom nhóm theo thời gian (Time-based Language Grouping)
+    Batched Whisper Turbo 1-Step Acoustic LID (<|nospeech|> + <|en|> vs <|vi|>)
       ↓
-    Language Timeline
-      ↓
-    EN: XX.X% | VI: YY.Y%
+    Contiguous Timeline Block Assembly -> EN % | VI % | Silence %
 """
 
 from __future__ import annotations
 
-import re
-import unicodedata
+import logging
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
-import torchaudio
+import torch.nn.functional as F
 
-from data.audio_preprocess import _highpass, load_audio_file
-from infer.transcribe import clean_whisper_hallucinations, get_transcriber
+from data.audio_preprocess import PreprocessConfig, _denoise as _noisereduce_denoise, load_waveform
+from infer.transcribe import get_transcriber
+from paths import ROOT
 
 SAMPLE_RATE = 16000
 PathLike = Union[str, Path]
 
-# Vietnamese-specific diacritic characters (100% deterministic VI signal)
-_VI_DIACRITIC_RE = re.compile(
-    r"[ăâđêôơưĂÂĐÊÔƠƯàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵ"
-    r"ÀẢÃÁẠẰẲẴẮẶẦẨẪẤẬÈẺẼÉẸỀỂỄẾỆÌỈĨÍỊÒỎÕÓỌỒỔỖỐỘỜỞỠỚỢÙỦŨÚỤỪỬỮỨỰỲỶỸÝỴ]"
-)
-_WORD_ALPHA_RE = re.compile(r"[A-Za-zÀ-ỹ]+")
-
-_LINGUA_DETECTOR = None
-
-
-def get_lingua_detector():
-    """Lazily build a singleton Lingua detector restricted strictly to EN and VI."""
-    global _LINGUA_DETECTOR
-    if _LINGUA_DETECTOR is None:
-        from lingua import Language, LanguageDetectorBuilder
-
-        _LINGUA_DETECTOR = (
-            LanguageDetectorBuilder.from_languages(Language.ENGLISH, Language.VIETNAMESE)
-            .with_preloaded_language_models()
-            .build()
-        )
-    return _LINGUA_DETECTOR
+# Ensure speaker-diarize package is importable for shared DeepFilterNet3 denoiser & RmsVad
+_DIARIZE_PKG_DIR = str(ROOT / "speaker-diarize")
+if _DIARIZE_PKG_DIR not in sys.path:
+    sys.path.insert(0, _DIARIZE_PKG_DIR)
 
 
 @dataclass
 class ClassroomAnalysisConfig:
-    """Configuration for diarization-free Classroom EN/VI Language Timeline analysis."""
+    """Configuration for Denoised, Speech-Only Classroom EN/VI/Silence Analysis."""
 
     model_name: str = "openai/whisper-large-v3-turbo"
-    highpass_hz: float = 80.0
-    chunk_sec: float = 28.0
-    silence_rms_threshold: float = 0.003
+    highpass_hz: float = 85.0
+    enable_denoise: bool = True
+    denoise_chunk_sec: float = 60.0
+    chunk_sec: float = 20.0
+    silence_rms_threshold: float = 0.0055
+    speech_band_min_ratio: float = 0.22
+    max_spectral_flatness: float = 0.48
+    no_speech_threshold: float = 0.65
     group_max_gap_sec: float = 1.5
-    group_max_duration_sec: float = 30.0
-    phrase_pause_sec: float = 0.9
+    group_max_duration_sec: float = 35.0
+    batch_size_cuda: int = 32
+    lang_id_batch_size_cuda: int = 32
 
 
-def _load_mono_16k(audio_path: PathLike, highpass_hz: float = 80.0) -> np.ndarray:
-    wav, sr = load_audio_file(audio_path)
-    mono = wav.mean(0) if wav.dim() > 1 else wav
-    if sr != SAMPLE_RATE and mono.numel() > 0:
-        mono = torchaudio.functional.resample(mono, sr, SAMPLE_RATE)
-    if highpass_hz > 0 and mono.numel() > 0:
-        mono = _highpass(mono, SAMPLE_RATE, highpass_hz)
+def _load_mono_16k(audio_path: PathLike, highpass_hz: float = 85.0) -> np.ndarray:
+    """Reuse shared data.audio_preprocess.load_waveform (16kHz mono + high-pass)."""
+    cfg = PreprocessConfig(
+        sample_rate=SAMPLE_RATE,
+        highpass_hz=highpass_hz,
+        denoise=False,
+        peak_normalize=False,
+    )
+    mono = load_waveform(audio_path, cfg, apply_preprocess=True)
     return mono.detach().cpu().numpy().astype(np.float32)
 
 
-def _has_vi_diacritics(text: str) -> bool:
-    return bool(_VI_DIACRITIC_RE.search(unicodedata.normalize("NFC", text)))
-
-
-def _is_pure_number_or_punct(word: str) -> bool:
-    return not bool(_WORD_ALPHA_RE.search(word))
-
-
-def _split_voiced_windows(
+def _denoise_classroom_audio(
     mono: np.ndarray,
     *,
     sample_rate: int = SAMPLE_RATE,
-    max_chunk_sec: float = 28.0,
-    silence_rms_threshold: float = 0.003,
+    chunk_sec: float = 60.0,
+    progress_callback: Optional[Callable[[str], None]] = None,
+) -> np.ndarray:
+    """Reuse existing speaker_diarize.denoise (DeepFilterNet3 + level_audio_to_target) in 60s chunks."""
+    if mono.size == 0:
+        return mono
+
+    chunk_samples = max(sample_rate * 10, int(chunk_sec * sample_rate))
+    total_chunks = max(1, int(np.ceil(mono.size / chunk_samples)))
+
+    # 1. Reuse existing DeepFilterNet3 singleton from speaker_diarize.denoise
+    try:
+        from speaker_diarize.denoise import (
+            _get_df_model,
+            denoise_with_deepfilternet,
+        )
+
+        _get_df_model()
+
+        out_parts: List[np.ndarray] = []
+        for idx in range(total_chunks):
+            if progress_callback and (idx == 0 or (idx + 1) % 3 == 0 or idx + 1 == total_chunks):
+                progress_callback(f"Đang khử nhiễu âm thanh tiết học ({idx + 1}/{total_chunks})...")
+            s = idx * chunk_samples
+            e = min(mono.size, s + chunk_samples)
+            seg = mono[s:e]
+            enhanced, _ = denoise_with_deepfilternet(seg, sample_rate)
+            if enhanced.size > seg.size:
+                enhanced = enhanced[: seg.size]
+            elif enhanced.size < seg.size:
+                enhanced = np.pad(enhanced, (0, seg.size - enhanced.size))
+            out_parts.append(enhanced.astype(np.float32))
+
+        denoised = np.concatenate(out_parts) if out_parts else mono
+        return denoised.astype(np.float32)
+    except Exception as exc:
+        logging.warning("DeepFilterNet unavailable for classroom denoise (%s); reusing audio_preprocess._denoise.", exc)
+
+    # 2. Fallback: reuse existing data.audio_preprocess._denoise (noisereduce) in chunks
+    try:
+        out_parts = []
+        for idx in range(total_chunks):
+            if progress_callback and (idx == 0 or (idx + 1) % 3 == 0 or idx + 1 == total_chunks):
+                progress_callback(f"Đang khử nhiễu nền âm thanh ({idx + 1}/{total_chunks})...")
+            s = idx * chunk_samples
+            e = min(mono.size, s + chunk_samples)
+            seg_t = torch.from_numpy(mono[s:e])
+            reduced_t = _noisereduce_denoise(seg_t, sample_rate, 0.75)
+            out_parts.append(reduced_t.detach().cpu().numpy().astype(np.float32))
+        return np.concatenate(out_parts) if out_parts else mono
+    except Exception:
+        return mono
+
+
+def _detect_speech_windows(
+    mono: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    max_chunk_sec: float = 20.0,
+    silence_rms_threshold: float = 0.0055,
+    speech_band_min_ratio: float = 0.22,
+    max_spectral_flatness: float = 0.48,
 ) -> List[Tuple[int, int]]:
-    """Split long audio into <= max_chunk_sec windows at low-energy pause points, skipping pure silence."""
+    """Extract strictly human-speech windows (<= max_chunk_sec) reusing speaker_diarize.denoise/segmentation + voice-band gate."""
     total_samples = int(mono.shape[0])
     if total_samples == 0:
         return []
 
-    frame_len = int(0.05 * sample_rate)  # 50ms frames
-    n_frames = max(1, total_samples // frame_len)
-    trimmed = mono[: n_frames * frame_len].reshape(n_frames, frame_len)
-    rms = np.sqrt(np.mean(trimmed ** 2, axis=1) + 1e-12)
-    voiced = rms >= silence_rms_threshold
+    from speaker_diarize.denoise import compute_rms_frames
+    from speaker_diarize.segmentation import RmsVad
 
-    if not np.any(voiced):
+    frame_len = int(0.05 * sample_rate)  # 50ms frames
+    rms, n_frames = compute_rms_frames(mono, frame_len)
+    if n_frames == 0:
+        return []
+    trimmed = mono[: n_frames * frame_len].reshape(n_frames, frame_len)
+
+    # Adaptive RMS floor passed into existing RmsVad
+    noise_floor = float(np.percentile(rms, 20))
+    effective_rms_thresh = max(silence_rms_threshold, min(0.015, noise_floor * 1.5))
+    thresh_db = float(20.0 * np.log10(max(effective_rms_thresh, 1e-6)))
+    vad = RmsVad(threshold_db=thresh_db)
+
+    # Build initial RMS speech mask from existing RmsVad.get_timestamps()
+    rms_mask = np.zeros(n_frames, dtype=bool)
+    for st in vad.get_timestamps(mono, sample_rate=sample_rate):
+        s_f = max(0, int(st["start"]) // frame_len)
+        e_f = min(n_frames, (int(st["end"]) + frame_len - 1) // frame_len)
+        if e_f > s_f:
+            rms_mask[s_f:e_f] = True
+
+    if not np.any(rms_mask):
         return []
 
-    # Merge voiced frames with short silence gaps (<= 1.2s) into speech islands
-    pad_frames = 4  # 200ms padding
-    merge_gap_frames = 24  # 1.2s
-    islands: List[Tuple[int, int]] = []
+    # Reject non-speech (low-freq hum, hiss, white noise, clicks) using 300-3400Hz voice-band ratio & spectral flatness
+    win = np.hanning(frame_len).astype(np.float32)
+    spec = np.abs(np.fft.rfft(trimmed * win, axis=1)) ** 2 + 1e-12
+    freqs = np.fft.rfftfreq(frame_len, d=1.0 / sample_rate)
+    voice_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+
+    total_power = np.sum(spec, axis=1)
+    voice_power = np.sum(spec[:, voice_mask], axis=1)
+    voice_ratio = voice_power / (total_power + 1e-12)
+
+    log_mean = np.mean(np.log(spec[:, voice_mask]), axis=1)
+    arith_mean = np.mean(spec[:, voice_mask], axis=1)
+    flatness = np.exp(log_mean) / (arith_mean + 1e-12)
+
+    speech_frame = (
+        rms_mask
+        & (voice_ratio >= speech_band_min_ratio)
+        & (flatness <= max_spectral_flatness)
+    )
+
+    # Require consecutive speech frames to reject isolated clicks/taps
+    if speech_frame.size >= 3:
+        kernel = np.ones(3, dtype=np.int32)
+        conv = np.convolve(speech_frame.astype(np.int32), kernel, mode="same")
+        speech_frame = speech_frame & (conv >= 2)
+
+    if not np.any(speech_frame):
+        return []
+
+    pad_frames = 5  # 250ms padding
+    merge_gap_frames = 20  # 1.0s gap bridging
+    islands_f: List[Tuple[int, int]] = []
     in_seg = False
     seg_start = 0
-    for i, v in enumerate(voiced):
+    for i, v in enumerate(speech_frame):
         if v and not in_seg:
             seg_start = max(0, i - pad_frames)
             in_seg = True
         elif not v and in_seg:
             end_i = min(n_frames, i + pad_frames)
-            if islands and seg_start - islands[-1][1] <= merge_gap_frames:
-                islands[-1] = (islands[-1][0], end_i)
+            if islands_f and seg_start - islands_f[-1][1] <= merge_gap_frames:
+                islands_f[-1] = (islands_f[-1][0], end_i)
             else:
-                islands.append((seg_start, end_i))
+                islands_f.append((seg_start, end_i))
             in_seg = False
     if in_seg:
         end_i = n_frames
-        if islands and seg_start - islands[-1][1] <= merge_gap_frames:
-            islands[-1] = (islands[-1][0], end_i)
+        if islands_f and seg_start - islands_f[-1][1] <= merge_gap_frames:
+            islands_f[-1] = (islands_f[-1][0], end_i)
         else:
-            islands.append((seg_start, end_i))
+            islands_f.append((seg_start, end_i))
 
-    # Split any island longer than max_chunk_sec at its quietest internal frame
+    islands_samples = [
+        (s_f * frame_len, min(total_samples, e_f * frame_len))
+        for s_f, e_f in islands_f
+        if (e_f - s_f) >= 6  # >= 300ms minimum speech island
+    ]
+
+    # Split any speech island longer than max_chunk_sec at its quietest internal pause point
     max_frames = int(max_chunk_sec / 0.05)
-    min_chunk_frames = int(8.0 / 0.05)
+    min_chunk_frames = int(6.0 / 0.05)
     windows: List[Tuple[int, int]] = []
-    for s_f, e_f in islands:
+    for s_samp, e_samp in islands_samples:
+        s_f = s_samp // frame_len
+        e_f = min(n_frames, (e_samp + frame_len - 1) // frame_len)
         cur = s_f
         while e_f - cur > max_frames:
             search_lo = cur + min_chunk_frames
@@ -153,221 +247,75 @@ def _split_voiced_windows(
     return windows
 
 
-def _extract_words_from_generate_output(
-    out: Dict[str, Any],
-    tokenizer: Any,
-    offset_sec: float,
-    chunk_duration_sec: float,
-) -> List[Dict[str, Any]]:
-    """Decode Whisper generate() token sequences + token_timestamps into UTF-8 words with timestamps."""
-    seq = out["sequences"][0].tolist()
-    token_ts = out.get("token_timestamps")
-    ts_list = token_ts[0].tolist() if token_ts is not None else [0.0] * len(seq)
-    special_ids = set(getattr(tokenizer, "all_special_ids", []) or [])
-    ts_begin = getattr(tokenizer, "timestamp_begin", None)
+def _resolve_whisper_control_token_ids(
+    model: Any, tokenizer: Any
+) -> Tuple[Optional[int], Optional[int], Optional[int], List[int], int]:
+    """Resolve (<|en|>, <|vi|>, <|nospeech|>, all_lang_tids, <|startoftranscript|>) token IDs."""
+    gen_cfg = getattr(model, "generation_config", None)
+    lang_to_id = getattr(gen_cfg, "lang_to_id", None) or {}
+    unk_id = getattr(tokenizer, "unk_token_id", None)
 
-    words: List[Dict[str, Any]] = []
-    buf_ids: List[int] = []
-    buf_start: Optional[float] = None
-    buf_end: Optional[float] = None
+    def _lookup(tok_str: str) -> Optional[int]:
+        tid = lang_to_id.get(tok_str)
+        if tid is None and hasattr(tokenizer, "convert_tokens_to_ids"):
+            cand = tokenizer.convert_tokens_to_ids(tok_str)
+            if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+                tid = cand
+        return int(tid) if isinstance(tid, int) and tid >= 0 else None
 
-    def _flush() -> None:
-        nonlocal buf_ids, buf_start, buf_end
-        if not buf_ids:
-            return
-        text = tokenizer.decode(buf_ids, skip_special_tokens=True).strip()
-        if text:
-            # Handle cases where multiple space-separated tokens ended up in one buffer
-            sub_words = text.split()
-            st = max(0.0, float(buf_start or 0.0))
-            en = max(st, float(buf_end if buf_end is not None else st + 0.25))
-            if len(sub_words) == 1:
-                words.append(
-                    {
-                        "word": sub_words[0],
-                        "start_sec": round(offset_sec + st, 3),
-                        "end_sec": round(offset_sec + min(chunk_duration_sec, en), 3),
-                    }
-                )
-            else:
-                span = max(0.05, en - st)
-                step = span / len(sub_words)
-                for idx_sw, sw in enumerate(sub_words):
-                    w_st = st + idx_sw * step
-                    w_en = st + (idx_sw + 1) * step
-                    words.append(
-                        {
-                            "word": sw,
-                            "start_sec": round(offset_sec + w_st, 3),
-                            "end_sec": round(offset_sec + min(chunk_duration_sec, w_en), 3),
-                        }
-                    )
-        buf_ids = []
-        buf_start = None
-        buf_end = None
+    en_tid = _lookup("<|en|>") or _lookup("en") or 50259
+    vi_tid = _lookup("<|vi|>") or _lookup("vi") or 50278
+    no_speech_tid = _lookup("<|nospeech|>") or 50363
 
-    for idx_t, tid in enumerate(seq):
-        t_sec = float(ts_list[idx_t]) if idx_t < len(ts_list) else 0.0
-        is_special = (tid in special_ids) or (ts_begin is not None and tid >= ts_begin)
-        if is_special:
-            if buf_ids and t_sec > (buf_end or 0.0):
-                buf_end = t_sec
-            _flush()
-            continue
+    all_lang_tids = sorted({int(v) for v in lang_to_id.values() if isinstance(v, int) and v >= 0})
+    if not all_lang_tids and en_tid is not None and vi_tid is not None:
+        all_lang_tids = [en_tid, vi_tid]
 
-        # Inspect raw piece to detect word boundary (leading space in Whisper BPE)
-        raw_piece = tokenizer.convert_ids_to_tokens(tid)
-        starts_new_word = isinstance(raw_piece, str) and (raw_piece.startswith("Ġ") or raw_piece.startswith(" "))
+    start_id = getattr(gen_cfg, "decoder_start_token_id", None)
+    if start_id is None:
+        start_id = _lookup("<|startoftranscript|>")
+    if start_id is None:
+        start_id = 50258
 
-        if starts_new_word and buf_ids:
-            if t_sec > (buf_end or 0.0):
-                buf_end = t_sec
-            _flush()
-
-        if not buf_ids:
-            buf_start = t_sec
-        buf_ids.append(tid)
-        buf_end = max(buf_end or t_sec, t_sec)
-
-    _flush()
-
-    # Ensure each word has a clean positive duration (fill end_sec from next word's start_sec when tight)
-    for k in range(len(words)):
-        w = words[k]
-        if w["end_sec"] <= w["start_sec"] + 0.02:
-            if k + 1 < len(words) and words[k + 1]["start_sec"] > w["start_sec"]:
-                w["end_sec"] = round(min(words[k + 1]["start_sec"], w["start_sec"] + 0.6), 3)
-            else:
-                w["end_sec"] = round(min(offset_sec + chunk_duration_sec, w["start_sec"] + 0.25), 3)
-
-    # Filter hallucinated chunks (e.g. "Thank you for watching", "Subscribe...")
-    joined = " ".join(w["word"] for w in words)
-    if not clean_whisper_hallucinations(joined):
-        return []
-
-    return words
+    return en_tid, vi_tid, no_speech_tid, all_lang_tids, int(start_id)
 
 
-def detect_word_languages_with_lingua(
-    words: List[Dict[str, Any]],
-    *,
-    phrase_pause_sec: float = 0.9,
-) -> List[Dict[str, Any]]:
-    """Classify each timestamped word as 'en' or 'vi' using Lingua (EN/VI) with phrase context."""
-    if not words:
-        return []
-
-    from lingua import Language
-
-    detector = get_lingua_detector()
-
-    # 1. Partition words into natural pause-delimited phrases so Lingua sees full bilingual context
-    phrases: List[List[int]] = []
-    cur_phrase: List[int] = [0]
-    for i in range(1, len(words)):
-        gap = float(words[i]["start_sec"]) - float(words[i - 1]["end_sec"])
-        prev_txt = words[i - 1]["word"]
-        if gap >= phrase_pause_sec or prev_txt.endswith((".", "!", "?")):
-            phrases.append(cur_phrase)
-            cur_phrase = [i]
-        else:
-            cur_phrase.append(i)
-    if cur_phrase:
-        phrases.append(cur_phrase)
-
-    labeled = [dict(w) for w in words]
-
-    for idx_list in phrases:
-        # Build phrase string and track exact character offsets of each word
-        spans: List[Tuple[int, int, int]] = []  # (word_idx, char_start, char_end)
-        parts: List[str] = []
-        cursor = 0
-        for wi in idx_list:
-            wtxt = labeled[wi]["word"]
-            if parts:
-                parts.append(" ")
-                cursor += 1
-            c_start = cursor
-            parts.append(wtxt)
-            cursor += len(wtxt)
-            spans.append((wi, c_start, cursor))
-        phrase_str = "".join(parts)
-
-        # Run Lingua multi-language span detection over the phrase
-        multi_res = detector.detect_multiple_languages_of(phrase_str)
-        char_lang: List[Optional[str]] = [None] * len(phrase_str)
-        for seg in multi_res:
-            code = "vi" if seg.language == Language.VIETNAMESE else "en"
-            for ci in range(max(0, seg.start_index), min(len(phrase_str), seg.end_index)):
-                char_lang[ci] = code
-
-        # Assign language to every word in the phrase
-        for wi, cs, ce in spans:
-            wtxt = labeled[wi]["word"]
-            if _is_pure_number_or_punct(wtxt):
-                labeled[wi]["language"] = None  # Inherit from neighbor below
-                continue
-            # Vietnamese diacritics are 100% deterministic VI
-            if _has_vi_diacritics(wtxt):
-                labeled[wi]["language"] = "vi"
-                continue
-            # Majority vote from Lingua's multi-language character span
-            seg_votes = [char_lang[ci] for ci in range(cs, ce) if char_lang[ci] is not None]
-            if seg_votes:
-                vi_v = sum(1 for v in seg_votes if v == "vi")
-                en_v = sum(1 for v in seg_votes if v == "en")
-                labeled[wi]["language"] = "vi" if vi_v > en_v else "en"
-            else:
-                # Fallback to direct Lingua single-word detection
-                det = detector.detect_language_of(wtxt)
-                labeled[wi]["language"] = "vi" if det == Language.VIETNAMESE else "en"
-
-    # Resolve numbers/punctuation by inheriting from nearest adjacent lexical word
-    last_lang = "en"
-    for i, item in enumerate(labeled):
-        if item.get("language") in ("en", "vi"):
-            last_lang = item["language"]
-        else:
-            # Look ahead first if at start of sequence
-            nxt_lang = next((labeled[j]["language"] for j in range(i + 1, len(labeled)) if labeled[j].get("language") in ("en", "vi")), None)
-            item["language"] = last_lang if i > 0 else (nxt_lang or "en")
-
-    return labeled
-
-
-def group_words_into_language_timeline(
-    labeled_words: List[Dict[str, Any]],
+def group_acoustic_chunks_into_timeline(
+    classified_chunks: List[Dict[str, Any]],
     *,
     max_gap_sec: float = 1.5,
-    max_duration_sec: float = 30.0,
+    max_duration_sec: float = 35.0,
 ) -> List[Dict[str, Any]]:
-    """Group consecutive same-language timestamped words into clean Language Timeline segments."""
-    if not labeled_words:
+    """Group consecutive same-language acoustic chunks ('en' | 'vi' | 'unknown') into timeline blocks."""
+    if not classified_chunks:
         return []
 
     groups: List[List[Dict[str, Any]]] = []
-    cur: List[Dict[str, Any]] = [labeled_words[0]]
+    cur: List[Dict[str, Any]] = [classified_chunks[0]]
 
-    for w in labeled_words[1:]:
+    for c in classified_chunks[1:]:
         prev = cur[-1]
-        same_lang = w["language"] == prev["language"]
-        gap = float(w["start_sec"]) - float(prev["end_sec"])
-        span = float(w["end_sec"]) - float(cur[0]["start_sec"])
+        same_lang = c["language"] == prev["language"]
+        gap = float(c["offset_sec"]) - float(prev["offset_sec"] + prev["duration_sec"])
+        span = float(c["offset_sec"] + c["duration_sec"]) - float(cur[0]["offset_sec"])
         if same_lang and gap <= max_gap_sec and span <= max_duration_sec:
-            cur.append(w)
+            cur.append(c)
         else:
             groups.append(cur)
-            cur = [w]
+            cur = [c]
     if cur:
         groups.append(cur)
 
     timeline: List[Dict[str, Any]] = []
     for idx, grp in enumerate(groups):
         lang = grp[0]["language"]
-        start_sec = round(float(grp[0]["start_sec"]), 2)
-        end_sec = round(max(start_sec + 0.05, float(grp[-1]["end_sec"])), 2)
-        dur_sec = round(end_sec - start_sec, 2)
-        transcript = " ".join(w["word"] for w in grp).strip()
+        start_sec = round(float(grp[0]["offset_sec"]), 2)
+        end_sec = round(float(grp[-1]["offset_sec"] + grp[-1]["duration_sec"]), 2)
+        dur_sec = round(max(0.1, end_sec - start_sec), 2)
+        label_text = (
+            "[Tiếng Anh]" if lang == "en" else ("[Tiếng Việt]" if lang == "vi" else "[Không xác định]")
+        )
+        rate = 2.4 if lang == "en" else 2.8
         timeline.append(
             {
                 "index": idx,
@@ -375,8 +323,8 @@ def group_words_into_language_timeline(
                 "start_sec": start_sec,
                 "end_sec": end_sec,
                 "duration_sec": dur_sec,
-                "word_count": len(grp),
-                "transcript": transcript,
+                "word_count": max(1, int(round(dur_sec * rate))),
+                "transcript": label_text,
             }
         )
     return timeline
@@ -384,8 +332,7 @@ def group_words_into_language_timeline(
 
 class ClassroomLanguageAnalyzer:
     """
-    Diarization-free Classroom EN/VI Language Timeline Analyzer:
-    Audio -> Whisper (Word Timestamps) -> Lingua (EN/VI) -> Time Grouping -> Language Timeline -> EN % | VI %.
+    Denoised, Speech-Only, Batched Classroom EN/VI/Silence Analyzer (Whisper Large-v3-Turbo Acoustic LID).
     """
 
     def __init__(
@@ -412,80 +359,118 @@ class ClassroomLanguageAnalyzer:
                 "allowed_languages": ["en", "vi"],
                 "device": self.device,
                 "torch_dtype": dtype,
-                "max_new_tokens": 440,
             },
         )
         return self._transcriber
 
-    def _transcribe_word_timestamps(
+    def _prepare_chunks(
         self,
         mono: np.ndarray,
+        windows: List[Tuple[int, int]],
+    ) -> List[Dict[str, Any]]:
+        """Slice verified speech windows with conservative peak leveling and energy filtering."""
+        items: List[Dict[str, Any]] = []
+        for s_samp, e_samp in windows:
+            chunk = mono[s_samp:e_samp]
+            if chunk.size < int(0.35 * SAMPLE_RATE):
+                continue
+            rms = float(np.sqrt(np.mean(chunk ** 2) + 1e-12))
+            peak = float(np.max(np.abs(chunk)))
+            # Drop low-energy residual noise / quiet breathing
+            if rms < 0.0042 or peak < 0.015:
+                continue
+            if rms >= 0.006 and 0.015 < peak < 0.85:
+                chunk = chunk * min(2.0, 0.88 / peak)
+            items.append(
+                {
+                    "audio": chunk,
+                    "offset_sec": s_samp / float(SAMPLE_RATE),
+                    "duration_sec": chunk.size / float(SAMPLE_RATE),
+                    "acoustic_unknown": False,
+                }
+            )
+        return items
+
+    def _classify_chunks_acoustic(
+        self,
+        chunk_items: List[Dict[str, Any]],
+        model: Any,
+        processor: Any,
+        tokenizer: Any,
+        device: torch.device,
+        dtype: torch.dtype,
         progress_callback: Optional[Callable[[str], None]] = None,
     ) -> List[Dict[str, Any]]:
-        cfg = self.config
-        windows = _split_voiced_windows(
-            mono,
-            sample_rate=SAMPLE_RATE,
-            max_chunk_sec=cfg.chunk_sec,
-            silence_rms_threshold=cfg.silence_rms_threshold,
+        """Fast, robust 1-step batched Whisper Acoustic LID (zero autoregressive hallucinations)."""
+        en_tid, vi_tid, no_speech_tid, all_lang_tids, start_id = _resolve_whisper_control_token_ids(
+            model, tokenizer
         )
-        if not windows:
-            return []
+        if en_tid is None or vi_tid is None:
+            for item in chunk_items:
+                item["language"] = "en"
+                item["p_en"] = 1.0
+                item["p_vi"] = 0.0
+            return chunk_items
 
-        transcriber = self._get_transcriber()
-        model = transcriber.model
-        processor = transcriber.processor
-        tokenizer = processor.tokenizer
-        device = transcriber.device
-        dtype = model.dtype
-
-        all_words: List[Dict[str, Any]] = []
-        total_win = len(windows)
+        is_cuda = device.type == "cuda"
+        batch_size = self.config.lang_id_batch_size_cuda if is_cuda else 4
+        classified: List[Dict[str, Any]] = []
+        total = len(chunk_items)
 
         with torch.inference_mode():
-            for w_idx, (s_samp, e_samp) in enumerate(windows):
-                if progress_callback and (w_idx == 0 or (w_idx + 1) % 3 == 0 or w_idx + 1 == total_win):
+            for idx in range(0, total, batch_size):
+                sub_items = chunk_items[idx : idx + batch_size]
+                if progress_callback and (idx == 0 or (idx + batch_size) % (batch_size * 2) == 0 or idx + len(sub_items) >= total):
                     progress_callback(
-                        f"Đang phiên âm & trích xuất word timestamps ({w_idx + 1}/{total_win}) bằng Whisper..."
+                        f"Đang phân tích âm học ngôn ngữ EN/VI ({min(total, idx + len(sub_items))}/{total} đoạn)..."
                     )
-                chunk = mono[s_samp:e_samp]
-                if chunk.size < int(0.15 * SAMPLE_RATE):
-                    continue
 
-                # Gentle peak normalization for quiet classroom recordings
-                peak = float(np.max(np.abs(chunk)))
-                if 1e-4 < peak < 0.9:
-                    chunk = chunk * min(4.0, 0.92 / peak)
-
-                offset_sec = s_samp / float(SAMPLE_RATE)
-                chunk_dur = chunk.size / float(SAMPLE_RATE)
-
+                audios = [it["audio"] for it in sub_items]
                 inputs = processor(
-                    chunk,
+                    audios,
                     sampling_rate=SAMPLE_RATE,
                     return_tensors="pt",
-                    return_attention_mask=True,
                 )
                 feats = inputs.input_features.to(device=device, dtype=dtype)
-                attn_mask = inputs.attention_mask.to(device=device) if "attention_mask" in inputs else None
-
-                gen_kwargs: Dict[str, Any] = {
-                    "task": "transcribe",
-                    "return_timestamps": True,
-                    "return_token_timestamps": True,
-                    "return_dict_in_generate": True,
-                    "max_new_tokens": 440,
-                }
-                if attn_mask is not None:
-                    gen_kwargs["attention_mask"] = attn_mask
-
-                out = model.generate(feats, **gen_kwargs)
-                chunk_words = _extract_words_from_generate_output(
-                    out, tokenizer, offset_sec=offset_sec, chunk_duration_sec=chunk_dur
+                dec_ids = torch.full(
+                    (feats.shape[0], 1),
+                    start_id,
+                    device=device,
+                    dtype=torch.long,
                 )
-                all_words.extend(chunk_words)
+                out = model(
+                    input_features=feats[:, :, :3000],
+                    decoder_input_ids=dec_ids,
+                    use_cache=False,
+                )
+                logits = out.logits[:, -1, :].float()
+                en_vi_probs = F.softmax(logits[:, [en_tid, vi_tid]], dim=-1).cpu().numpy()
+                all_probs = F.softmax(logits, dim=-1)
+                p_nospeech = (
+                    all_probs[:, no_speech_tid].cpu().numpy()
+                    if (no_speech_tid is not None and no_speech_tid < all_probs.shape[-1])
+                    else np.zeros(len(sub_items))
+                )
 
-        return all_words
+                for j, item in enumerate(sub_items):
+                    p_en = float(en_vi_probs[j, 0])
+                    p_vi = float(en_vi_probs[j, 1])
+                    p_ns = float(p_nospeech[j])
+
+                    if p_ns > 0.65 and (p_en + p_vi) < 0.15:
+                        lang = "unknown"
+                    elif p_vi > 0.45:
+                        lang = "vi"
+                    else:
+                        lang = "en"
+
+                    item_copy = dict(item)
+                    item_copy["language"] = lang
+                    item_copy["p_en"] = p_en
+                    item_copy["p_vi"] = p_vi
+                    classified.append(item_copy)
+
+        return classified
 
     def analyze(
         self,
@@ -494,58 +479,120 @@ class ClassroomLanguageAnalyzer:
         progress_callback: Optional[Callable[[str], None]] = None,
         **_ignored: Any,
     ) -> Dict[str, Any]:
-        """Run full diarization-free Classroom EN/VI Language Timeline analysis."""
+        """Run full denoised, speech-only Classroom EN / VI / Silence analysis."""
         cfg = self.config
 
         if progress_callback:
-            progress_callback("Đang tải bản ghi âm tiết học (16kHz mono)...")
+            progress_callback("Đang chuẩn bị bản ghi âm tiết học...")
 
         mono = _load_mono_16k(audio_path, highpass_hz=cfg.highpass_hz)
         total_audio_sec = round(float(mono.shape[0]) / float(SAMPLE_RATE), 2)
 
-        # 1. Whisper -> Transcript + Word Timestamps
-        raw_words = self._transcribe_word_timestamps(mono, progress_callback=progress_callback)
+        # 0. Audio Denoising (DeepFilterNet3 -> noisereduce fallback)
+        if cfg.enable_denoise and mono.size > 0:
+            mono = _denoise_classroom_audio(
+                mono,
+                sample_rate=SAMPLE_RATE,
+                chunk_sec=cfg.denoise_chunk_sec,
+                progress_callback=progress_callback,
+            )
 
-        # 2. Lingua (EN / VI)
+        # 1. Speech-Only Gate -> Speech Windows (loại bỏ khoảng lặng & tạp âm)
         if progress_callback:
-            progress_callback(f"Đang phân loại ngôn ngữ EN / VI cho {len(raw_words)} từ bằng Lingua...")
-        labeled_words = detect_word_languages_with_lingua(
-            raw_words, phrase_pause_sec=cfg.phrase_pause_sec
+            progress_callback("Đang lọc tách các đoạn tiếng nói (loại bỏ khoảng lặng & tạp âm)...")
+
+        windows = _detect_speech_windows(
+            mono,
+            sample_rate=SAMPLE_RATE,
+            max_chunk_sec=cfg.chunk_sec,
+            silence_rms_threshold=cfg.silence_rms_threshold,
+            speech_band_min_ratio=cfg.speech_band_min_ratio,
+            max_spectral_flatness=cfg.max_spectral_flatness,
         )
 
-        # 3. Gom nhóm theo thời gian -> Language Timeline
+        chunk_items = self._prepare_chunks(mono, windows)
+        if not chunk_items:
+            return {
+                "duration": {
+                    "total_audio_sec": total_audio_sec,
+                    "total_speech_sec": 0.0,
+                    "en_speech_sec": 0.0,
+                    "vi_speech_sec": 0.0,
+                    "unknown_speech_sec": 0.0,
+                    "silence_sec": total_audio_sec,
+                    "speech_ratio_percent": 0.0,
+                },
+                "overall": {
+                    "en_words": 0,
+                    "vi_words": 0,
+                    "unknown_words": 0,
+                    "total_words": 0,
+                    "en_percent": 0.0,
+                    "vi_percent": 0.0,
+                    "unknown_percent": 0.0,
+                    "en_time_percent": 0.0,
+                    "vi_time_percent": 0.0,
+                    "unknown_time_percent": 0.0,
+                },
+                "timeline": [],
+            }
+
+        # 2. Fast 1-Step Batched Whisper Acoustic LID (Zero Hallucination)
+        transcriber = self._get_transcriber()
+        model = transcriber.model
+        processor = transcriber.processor
+        tokenizer = processor.tokenizer
+        device = transcriber.device
+        dtype = model.dtype
+
         if progress_callback:
-            progress_callback("Đang gom nhóm theo thời gian để dựng Language Timeline...")
-        timeline = group_words_into_language_timeline(
-            labeled_words,
+            progress_callback(f"Đang phân tích âm học ngôn ngữ EN/VI ({len(chunk_items)} đoạn)...")
+
+        classified_chunks = self._classify_chunks_acoustic(
+            chunk_items, model, processor, tokenizer, device, dtype, progress_callback=progress_callback
+        )
+
+        # 3. Group into chronological timeline
+        if progress_callback:
+            progress_callback("Đang tổng hợp diễn biến ngôn ngữ tiết học...")
+
+        timeline = group_acoustic_chunks_into_timeline(
+            classified_chunks,
             max_gap_sec=cfg.group_max_gap_sec,
             max_duration_sec=cfg.group_max_duration_sec,
         )
 
-        # 4. Aggregate EN vs VI statistics (by words and by speaking duration)
+        # 4. Statistics aggregation
         en_words = sum(seg["word_count"] for seg in timeline if seg["language"] == "en")
         vi_words = sum(seg["word_count"] for seg in timeline if seg["language"] == "vi")
-        total_words = en_words + vi_words
+        unknown_words = sum(seg["word_count"] for seg in timeline if seg["language"] == "unknown")
+        total_words = en_words + vi_words + unknown_words
 
         en_speech_sec = round(sum(seg["duration_sec"] for seg in timeline if seg["language"] == "en"), 2)
         vi_speech_sec = round(sum(seg["duration_sec"] for seg in timeline if seg["language"] == "vi"), 2)
-        total_speech_sec = round(min(total_audio_sec, en_speech_sec + vi_speech_sec), 2)
+        unknown_speech_sec = round(sum(seg["duration_sec"] for seg in timeline if seg["language"] == "unknown"), 2)
+        total_speech_sec = round(min(total_audio_sec, en_speech_sec + vi_speech_sec + unknown_speech_sec), 2)
         silence_sec = round(max(0.0, total_audio_sec - total_speech_sec), 2)
         speech_ratio = round(100.0 * total_speech_sec / total_audio_sec, 1) if total_audio_sec > 0 else 0.0
 
         if total_words > 0:
             en_pct = round(100.0 * en_words / total_words, 1)
-            vi_pct = round(max(0.0, 100.0 - en_pct), 1)
+            vi_pct = round(100.0 * vi_words / total_words, 1)
+            unknown_pct = round(max(0.0, 100.0 - en_pct - vi_pct), 1)
         else:
             en_pct = 0.0
             vi_pct = 0.0
+            unknown_pct = 0.0
 
-        if en_speech_sec + vi_speech_sec > 0:
-            en_time_pct = round(100.0 * en_speech_sec / (en_speech_sec + vi_speech_sec), 1)
-            vi_time_pct = round(max(0.0, 100.0 - en_time_pct), 1)
+        sum_speech_sec = en_speech_sec + vi_speech_sec + unknown_speech_sec
+        if sum_speech_sec > 0:
+            en_time_pct = round(100.0 * en_speech_sec / sum_speech_sec, 1)
+            vi_time_pct = round(100.0 * vi_speech_sec / sum_speech_sec, 1)
+            unknown_time_pct = round(max(0.0, 100.0 - en_time_pct - vi_time_pct), 1)
         else:
             en_time_pct = 0.0
             vi_time_pct = 0.0
+            unknown_time_pct = 0.0
 
         return {
             "duration": {
@@ -553,17 +600,21 @@ class ClassroomLanguageAnalyzer:
                 "total_speech_sec": total_speech_sec,
                 "en_speech_sec": en_speech_sec,
                 "vi_speech_sec": vi_speech_sec,
+                "unknown_speech_sec": unknown_speech_sec,
                 "silence_sec": silence_sec,
                 "speech_ratio_percent": speech_ratio,
             },
             "overall": {
                 "en_words": en_words,
                 "vi_words": vi_words,
+                "unknown_words": unknown_words,
                 "total_words": total_words,
                 "en_percent": en_pct,
                 "vi_percent": vi_pct,
+                "unknown_percent": unknown_pct,
                 "en_time_percent": en_time_pct,
                 "vi_time_percent": vi_time_pct,
+                "unknown_time_percent": unknown_time_pct,
             },
             "timeline": timeline,
         }
@@ -576,6 +627,6 @@ def analyze_classroom_audio(
     device: Optional[str] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Convenience function to run diarization-free Classroom EN/VI Language Timeline analysis."""
+    """Convenience function to run denoised, speech-only Classroom EN / VI / Silence analysis."""
     analyzer = ClassroomLanguageAnalyzer(transcriber=transcriber, device=device)
     return analyzer.analyze(audio_path, progress_callback=progress_callback)

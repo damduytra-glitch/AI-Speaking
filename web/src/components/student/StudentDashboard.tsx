@@ -15,7 +15,6 @@ import {
   Play,
   RotateCcw,
   Search,
-  Sparkles,
   Timer,
   TrendingUp,
 } from 'lucide-react';
@@ -29,7 +28,6 @@ import {
 import {
   fetchStudentAssessmentsPage,
   fetchStudentOverviewData,
-  fetchStudentProfile,
   type StudentOverviewData,
 } from '@/lib/student';
 import {
@@ -48,17 +46,19 @@ import {
   type ScoreTrendPoint,
 } from '@/components/ui/AnalyticsCharts';
 import { useToast } from '@/components/ToastProvider';
+import { fetchStudentAssignments, fetchStudentClasses, type StudentClassEnrollment } from '@/lib/classes';
 import { AssessmentCard, AssessmentDetailModal } from '@/components/AssessmentDetailModal';
 import { PracticeDetailModal } from '@/components/PracticeDetailModal';
 import { PracticeSessionRunner } from './PracticeSessionRunner';
+import { StudentClassesView } from './StudentClassesView';
 import type {
   Assessment,
+  AssignmentRecord,
   PracticeSession,
   Profile,
   Question,
   QuestionSet,
   SessionMode,
-  TeacherBasicInfo,
 } from '@/lib/types';
 
 interface StudentDashboardProps {
@@ -81,8 +81,20 @@ export function StudentDashboard({
 }: StudentDashboardProps) {
   const { showToast } = useToast();
 
-  // Teacher info (used in overview + results fallback)
-  const [teacherInfo, setTeacherInfo] = useState<TeacherBasicInfo | null>(null);
+  // Enrolled classes & assignments summary
+  const [myEnrollments, setMyEnrollments] = useState<StudentClassEnrollment[]>([]);
+  const [myAssignments, setMyAssignments] = useState<AssignmentRecord[]>([]);
+  const primaryTeacherName = myEnrollments[0]?.teachers?.[0]?.full_name || 'Giáo viên';
+
+  useEffect(() => {
+    Promise.all([
+      fetchStudentClasses(currentUser.id).catch(() => []),
+      fetchStudentAssignments(currentUser.id).catch(() => []),
+    ]).then(([enrs, asgs]) => {
+      setMyEnrollments(enrs);
+      setMyAssignments(asgs);
+    });
+  }, [currentUser.id, activeTab]);
 
   // Overview state
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -109,12 +121,14 @@ export function StudentDashboard({
   const [resumeDraft, setResumeDraft] = useState<{
     set: QuestionSet & { questions: Question[] };
     draft: PracticeSession;
+    assignment?: AssignmentRecord | null;
   } | null>(null);
 
   // Active Practice/Exam Session
   const [activeRunner, setActiveRunner] = useState<{
     set: QuestionSet & { questions: Question[] };
     mode: SessionMode;
+    assignment?: AssignmentRecord | null;
     initialSession: PracticeSession | null;
   } | null>(null);
 
@@ -141,22 +155,6 @@ export function StudentDashboard({
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [selectedAssessment, setSelectedAssessment] = useState<Assessment | null>(null);
-
-  // ── Profile teacher info ───────────────────────────────────────────────────
-  useEffect(() => {
-    if (activeTab !== 'overview' && activeTab !== 'results') return;
-    let cancelled = false;
-    fetchStudentProfile(currentUser.id)
-      .then((res) => {
-        if (!cancelled && res.teacher) setTeacherInfo(res.teacher);
-      })
-      .catch(() => {
-        // ignore teacher fetch error
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeTab, currentUser.id]);
 
   // ── Overview Loader ────────────────────────────────────────────────────────
   const loadOverview = useCallback(async () => {
@@ -364,11 +362,52 @@ export function StudentDashboard({
     setActiveRunner({ set: chosenSet, mode: 'practice', initialSession: null });
   };
 
+  const handleStartAssignment = async (asg: AssignmentRecord) => {
+    setLoadingSetDetail(true);
+    try {
+      const fullSet = await fetchSetWithQuestions(asg.set_id);
+      if (!fullSet.questions || fullSet.questions.length === 0) {
+        showToast('Bộ đề của bài tập này chưa có câu hỏi nào.', 'danger');
+        return;
+      }
+
+      if (asg.mode === 'exam') {
+        setActiveRunner({
+          set: fullSet,
+          mode: 'exam',
+          assignment: asg,
+          initialSession: null,
+        });
+        return;
+      }
+
+      const draft = await fetchActiveSession(currentUser.id, fullSet.id, 'practice', asg.id);
+      if (draft && draft.practice_answers && draft.practice_answers.length > 0) {
+        setResumeDraft({ set: fullSet, draft, assignment: asg });
+        return;
+      }
+      if (draft?.id) {
+        await cancelSession(draft.id);
+      }
+      setActiveRunner({
+        set: fullSet,
+        mode: 'practice',
+        assignment: asg,
+        initialSession: null,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Không thể mở bài tập', 'danger');
+    } finally {
+      setLoadingSetDetail(false);
+    }
+  };
+
   const handleResumeContinue = () => {
     if (!resumeDraft) return;
     setActiveRunner({
       set: resumeDraft.set,
       mode: 'practice',
+      assignment: resumeDraft.assignment || null,
       initialSession: resumeDraft.draft,
     });
     setResumeDraft(null);
@@ -377,13 +416,19 @@ export function StudentDashboard({
   const handleResumeFresh = async () => {
     if (!resumeDraft) return;
     const targetSet = resumeDraft.set;
+    const targetAsg = resumeDraft.assignment || null;
     await cancelSession(resumeDraft.draft.id);
     setResumeDraft(null);
-    setActiveRunner({ set: targetSet, mode: 'practice', initialSession: null });
+    setActiveRunner({
+      set: targetSet,
+      mode: 'practice',
+      assignment: targetAsg,
+      initialSession: null,
+    });
   };
 
   useEffect(() => {
-    if (activeTab !== 'practice' && activeRunner) {
+    if (activeTab !== 'practice' && activeTab !== 'classes' && activeRunner) {
       setActiveRunner(null);
       onPracticeGuardChange(false);
     }
@@ -394,30 +439,32 @@ export function StudentDashboard({
   if (activeTab === 'overview' && overviewLoading && !overviewData) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-slate-500">
-        <Loader2 className="mb-3 h-8 w-8 animate-spin text-indigo-600" />
+        <Loader2 className="mb-3 h-8 w-8 animate-spin text-blue-600" />
         <p className="text-sm">Đang tải không gian học tập...</p>
       </div>
     );
   }
 
-  if (activeTab === 'practice' && activeRunner) {
+  if ((activeTab === 'practice' || activeTab === 'classes') && activeRunner) {
     return (
       <PracticeSessionRunner
         currentUser={currentUser}
         questionSet={activeRunner.set}
         mode={activeRunner.mode}
+        assignment={activeRunner.assignment || null}
         initialSession={activeRunner.initialSession}
         gpuUrl={gpuUrl}
         onSessionGuardChange={onPracticeGuardChange}
         onFinished={() => {
+          const wasAssignment = Boolean(activeRunner.assignment);
           setActiveRunner(null);
           onPracticeGuardChange(false);
-          onNavigate('results');
+          onNavigate(wasAssignment ? 'classes' : 'results');
         }}
         onExit={async () => {
           setActiveRunner(null);
           onPracticeGuardChange(false);
-          await loadPublishedSetsPage();
+          if (activeTab === 'practice') await loadPublishedSetsPage();
         }}
       />
     );
@@ -461,9 +508,9 @@ export function StudentDashboard({
               <button
                 type="button"
                 onClick={() => onNavigate('practice')}
-                className="btn-glow inline-flex items-center gap-2 rounded-2xl bg-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-lg shadow-indigo-600/20 hover:bg-indigo-500 transition"
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition-colors duration-150"
               >
-                <Mic className="h-4 w-4" />
+                <Mic className="size-4" />
                 Luyện Speaking Ngay
               </button>
             }
@@ -490,7 +537,7 @@ export function StudentDashboard({
           {/* 4 KPIs */}
           <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
             <div className="section-card card-interactive flex items-center gap-3.5 !p-4">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-blue-600">
                 <ClipboardCheck className="h-5 w-5" />
               </div>
               <div>
@@ -514,11 +561,11 @@ export function StudentDashboard({
             </div>
 
             <div className="section-card card-interactive flex items-center gap-3.5 !p-4">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-sky-50 text-sky-600">
-                <Sparkles className="h-5 w-5" />
+              <div className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+                <Mic className="size-5" />
               </div>
               <div>
-                <div className="text-2xl font-extrabold text-sky-600 tabular-nums">
+                <div className="text-2xl font-bold text-blue-600 tabular-nums">
                   {stats.avgPR}
                 </div>
                 <div className="text-xs font-medium text-slate-500">Điểm Phát âm TB</div>
@@ -544,7 +591,7 @@ export function StudentDashboard({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
-                    <TrendingUp className="h-4 w-4 text-indigo-600" />
+                    <TrendingUp className="h-4 w-4 text-blue-600" />
                     Xu hướng điểm số gần đây
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500">
@@ -558,7 +605,7 @@ export function StudentDashboard({
             <div className="section-card lg:col-span-5 flex flex-col justify-between space-y-3">
               <div>
                 <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
-                  <BarChart3 className="h-4 w-4 text-indigo-600" />
+                  <BarChart3 className="h-4 w-4 text-blue-600" />
                   Hồ sơ 4 kỹ năng Speaking
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
@@ -566,9 +613,9 @@ export function StudentDashboard({
                 </p>
               </div>
 
-              <div className="flex justify-center py-1">
+              <div className="flex justify-center py-2">
                 <SkillRadarChart
-                  size={232}
+                  size={255}
                   skills={[
                     { label: 'Pronunciation (P)', value: skillMetrics.acc },
                     { label: 'Fluency (FC)', value: skillMetrics.ctx },
@@ -580,24 +627,73 @@ export function StudentDashboard({
             </div>
           </div>
 
-          {/* Teacher Card + Recent Results */}
+          {/* My Classes & Upcoming Assignments + Recent Results */}
           <div className="grid gap-6 lg:grid-cols-12">
             <div className="section-card lg:col-span-5 space-y-3">
-              <h3 className="flex items-center gap-2 border-b border-slate-100 pb-3 text-base font-bold text-slate-900">
-                <GraduationCap className="h-5 w-5 text-sky-600" />
-                Giáo viên Phụ trách lớp
-              </h3>
-              {teacherInfo ? (
-                <div className="space-y-1.5 rounded-2xl border border-slate-100 bg-slate-50/80 p-4 text-sm">
-                  <div className="font-bold text-slate-900">{teacherInfo.full_name}</div>
-                  <div className="text-xs text-slate-500">{teacherInfo.email}</div>
-                  {teacherInfo.phone && (
-                    <div className="text-xs text-slate-500">SĐT: {teacherInfo.phone}</div>
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                  <GraduationCap className="size-5 text-blue-600" />
+                  Lớp học &amp; Bài tập sắp hạn
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('classes')}
+                  className="text-xs font-semibold text-blue-600 hover:text-blue-700"
+                >
+                  Chi tiết →
+                </button>
+              </div>
+              {myEnrollments.length > 0 ? (
+                <div className="space-y-2.5">
+                  {myEnrollments.slice(0, 2).map((enr) => (
+                    <div
+                      key={enr.classInfo.id}
+                      className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 truncate">
+                          {enr.classInfo.name}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                          {enr.classInfo.code}
+                        </span>
+                      </div>
+                      <div className="text-slate-500">
+                        GV:{' '}
+                        {enr.teachers.length > 0
+                          ? enr.teachers.map((t) => t.full_name).join(', ')
+                          : 'Đang cập nhật'}
+                      </div>
+                    </div>
+                  ))}
+                  {myAssignments.filter((a) => (a.used_attempts || 0) === 0).length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="text-[11px] font-semibold uppercase text-slate-500">
+                        Bài tập chưa nộp
+                      </div>
+                      {myAssignments
+                        .filter((a) => (a.used_attempts || 0) === 0)
+                        .slice(0, 3)
+                        .map((a) => (
+                          <button
+                            key={a.id}
+                            type="button"
+                            onClick={() => {
+                              onNavigate('classes');
+                              void handleStartAssignment(a);
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-left text-xs hover:bg-blue-100 transition-colors duration-150"
+                          >
+                            <span className="truncate font-semibold text-slate-900">{a.title}</span>
+                            <span className="shrink-0 font-semibold text-blue-700">Làm ngay →</span>
+                          </button>
+                        ))}
+                    </div>
                   )}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">
-                  Bạn chưa được gán giáo viên phụ trách lớp. Vui lòng liên hệ Quản trị viên để được phân lớp.
+                <p className="text-xs text-slate-500 text-pretty">
+                  Bạn đang chờ Quản trị viên xếp lớp. Trong lúc chờ, hãy vào mục Kho tự luyện để luyện Speaking ngay.
                 </p>
               )}
             </div>
@@ -611,7 +707,7 @@ export function StudentDashboard({
                 <button
                   type="button"
                   onClick={() => onNavigate('results')}
-                  className="text-xs font-semibold text-indigo-600 hover:text-indigo-500"
+                  className="text-xs font-semibold text-blue-600 hover:text-blue-500"
                 >
                   Xem tất cả →
                 </button>
@@ -628,7 +724,7 @@ export function StudentDashboard({
                       key={s.id}
                       type="button"
                       onClick={() => setSelectedSessionId(s.id)}
-                      className="flex w-full items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50/75 p-3.5 text-left hover:border-indigo-300 hover:bg-white transition"
+                      className="flex w-full items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50/75 p-3.5 text-left hover:border-blue-300 hover:bg-white transition"
                     >
                       <div className="min-w-0">
                         <div className="truncate text-sm font-bold text-slate-900">
@@ -651,7 +747,7 @@ export function StudentDashboard({
                     <AssessmentCard
                       key={a.id}
                       assessment={a}
-                      fallbackTeacherName={teacherInfo?.full_name || 'Giáo viên'}
+                      fallbackTeacherName={primaryTeacherName}
                       onSelect={setSelectedAssessment}
                     />
                   ))}
@@ -663,12 +759,22 @@ export function StudentDashboard({
       )}
 
       {/* TAB 2: PRACTICE & EXAM CATALOG (SERVER-PAGINATED) */}
+      {/* TAB: MY CLASSES & ASSIGNMENTS */}
+      {activeTab === 'classes' && (
+        <StudentClassesView
+          currentUser={currentUser}
+          onStartAssignment={handleStartAssignment}
+          onOpenSelfPractice={() => onNavigate('practice')}
+          onViewSessionDetail={setSelectedSessionId}
+        />
+      )}
+
       {activeTab === 'practice' && (
         <div className="space-y-6">
           <PageHeader
-            eyebrow="LUYỆN TẬP & THI THỬ"
-            title="Kho Bộ đề Speaking"
-            subtitle="Chọn bộ đề để luyện từng câu nhận phản hồi AI ngay hoặc thi thử bấm giờ."
+            eyebrow="KHO TỰ LUYỆN CHUNG"
+            title="Kho Bộ đề Tự luyện Speaking"
+            subtitle="Tự chọn bộ đề công khai để luyện tập từng câu hoặc thi thử bấm giờ ngoài bài tập bắt buộc của lớp."
             pill={<span>{setsData.total} bộ đề khả dụng</span>}
           />
 
@@ -680,7 +786,7 @@ export function StudentDashboard({
                 value={setSearch}
                 onChange={(e) => setSetSearch(e.target.value)}
                 placeholder="Tìm bộ đề hoặc giáo viên..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/80 py-2.5 pl-9 pr-3 text-sm text-slate-900 placeholder-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/80 py-2.5 pl-9 pr-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
               />
             </div>
 
@@ -690,7 +796,7 @@ export function StudentDashboard({
                 setExamFilter(e.target.value);
                 setSetsPage(1);
               }}
-              className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none"
+              className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none"
             >
               <option value="">Tất cả định dạng</option>
               <option value="ielts">IELTS Speaking</option>
@@ -705,7 +811,7 @@ export function StudentDashboard({
                 setLevelFilter(e.target.value);
                 setSetsPage(1);
               }}
-              className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none"
+              className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none"
             >
               <option value="">Mọi trình độ</option>
               <option value="beginner">Cơ bản</option>
@@ -716,7 +822,7 @@ export function StudentDashboard({
 
           {setsLoading && setsData.items.length === 0 ? (
             <div className="section-card flex items-center justify-center py-12 text-slate-500">
-              <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-600" />
+              <Loader2 className="mr-2 h-5 w-5 animate-spin text-blue-600" />
               <span className="text-sm">Đang tải danh sách bộ đề...</span>
             </div>
           ) : setsData.items.length === 0 ? (
@@ -737,7 +843,7 @@ export function StudentDashboard({
                   >
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                        <span className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700">
                           {getExamTypeName(qs.exam_type)}
                         </span>
                         <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
@@ -761,9 +867,9 @@ export function StudentDashboard({
                       type="button"
                       disabled={loadingSetDetail}
                       onClick={() => handleOpenQuestionSet(qs)}
-                      className="btn-glow inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white shadow-md shadow-indigo-600/20 hover:bg-indigo-500 disabled:opacity-50 transition"
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors duration-150"
                     >
-                      <Play className="h-3.5 w-3.5" />
+                      <Play className="size-3.5" />
                       Bắt đầu Học / Thi thử
                     </button>
                   </div>
@@ -797,7 +903,7 @@ export function StudentDashboard({
                   onClick={() => setResultsTab('practice')}
                   className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
                     resultsTab === 'practice'
-                      ? 'bg-white text-indigo-700 shadow-sm'
+                      ? 'bg-white text-blue-700 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -808,7 +914,7 @@ export function StudentDashboard({
                   onClick={() => setResultsTab('assess')}
                   className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
                     resultsTab === 'assess'
-                      ? 'bg-white text-indigo-700 shadow-sm'
+                      ? 'bg-white text-blue-700 shadow-sm'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -818,10 +924,10 @@ export function StudentDashboard({
             }
           />
 
-          <div key={resultsTab} className="animate-tab-in">
+          <div key={resultsTab}>
             {resultsTab === 'practice' ? (
               <div className="space-y-4">
-                <div className="section-card flex flex-wrap gap-3">
+                <div className="section-card flex flex-wrap items-center gap-3">
                   <div className="relative flex-1 min-w-[220px]">
                     <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <input
@@ -829,26 +935,39 @@ export function StudentDashboard({
                       value={resultsSearch}
                       onChange={(e) => setResultsSearch(e.target.value)}
                       placeholder="Tìm tên bộ đề..."
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/80 py-2.5 pl-9 pr-3 text-sm text-slate-900 placeholder-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50/80 py-2.5 pl-9 pr-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
                     />
                   </div>
-                  <select
-                    value={resultsModeFilter}
-                    onChange={(e) => {
-                      setResultsModeFilter(e.target.value as 'all' | 'practice' | 'exam');
-                      setSessionsPage(1);
-                    }}
-                    className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2.5 text-sm text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none"
-                  >
-                    <option value="all">Tất cả hình thức</option>
-                    <option value="practice">Chỉ Luyện tập</option>
-                    <option value="exam">Chỉ Thi thử</option>
-                  </select>
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1">
+                    {(
+                      [
+                        { id: 'all', label: 'Tất cả' },
+                        { id: 'practice', label: 'Luyện tập' },
+                        { id: 'exam', label: 'Thi thử' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setResultsModeFilter(opt.id);
+                          setSessionsPage(1);
+                        }}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
+                          resultsModeFilter === opt.id
+                            ? 'bg-white text-slate-900 shadow-sm'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {sessionsLoading && sessionsData.items.length === 0 ? (
                   <div className="section-card flex items-center justify-center py-12 text-slate-500">
-                    <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-600" />
+                    <Loader2 className="mr-2 h-5 w-5 animate-spin text-blue-600" />
                     <span className="text-sm">Đang tải lịch sử bài làm...</span>
                   </div>
                 ) : sessionsData.items.length === 0 ? (
@@ -871,10 +990,10 @@ export function StudentDashboard({
                                 {s.question_set?.title || 'Bộ đề Speaking'}
                               </span>
                               <span
-                                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                                className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
                                   s.mode === 'exam'
-                                    ? 'border border-violet-200 bg-violet-50 text-violet-700'
-                                    : 'border border-sky-200 bg-sky-50 text-sky-700'
+                                    ? 'border border-amber-200 bg-amber-50 text-amber-800'
+                                    : 'border border-blue-200 bg-blue-50 text-blue-700'
                                 }`}
                               >
                                 {s.mode === 'exam' ? s.exam_band || 'Thi thử' : 'Luyện tập'}
@@ -918,7 +1037,7 @@ export function StudentDashboard({
               </div>
             ) : assessmentsLoading && assessmentsData.items.length === 0 ? (
               <div className="section-card flex items-center justify-center py-12 text-slate-500">
-                <Loader2 className="mr-2 h-5 w-5 animate-spin text-indigo-600" />
+                <Loader2 className="mr-2 h-5 w-5 animate-spin text-blue-600" />
                 <span className="text-sm">Đang tải danh sách buổi chấm 1-1...</span>
               </div>
             ) : assessmentsData.items.length === 0 ? (
@@ -936,7 +1055,7 @@ export function StudentDashboard({
                     <AssessmentCard
                       key={a.id}
                       assessment={a}
-                      fallbackTeacherName={teacherInfo?.full_name || 'Giáo viên phụ trách'}
+                      fallbackTeacherName={primaryTeacherName}
                       onSelect={setSelectedAssessment}
                     />
                   ))}
@@ -984,10 +1103,10 @@ export function StudentDashboard({
           <button
             type="button"
             onClick={() => handleSelectMode('exam')}
-            className="flex flex-col items-start gap-2 rounded-2xl border border-violet-200 bg-violet-50/75 p-4 text-left hover:bg-violet-50 hover:border-violet-300 transition"
+            className="flex flex-col items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-4 text-left hover:border-amber-300 transition-colors duration-150"
           >
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-100 text-violet-600">
-              <Timer className="h-5 w-5" />
+            <div className="flex size-10 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
+              <Timer className="size-5" />
             </div>
             <div className="text-sm font-bold text-slate-900">Thi thử bấm giờ</div>
             <p className="text-xs leading-relaxed text-slate-600">
@@ -1002,12 +1121,12 @@ export function StudentDashboard({
         open={Boolean(resumeDraft)}
         onClose={() => setResumeDraft(null)}
         maxWidthClass="max-w-md"
-        title="Phát hiện bản nháp luyện tập"
+        title="Tiếp tục bài làm đang dở?"
       >
         <div className="space-y-4 text-sm text-slate-600">
           <p>
-            Bạn đã làm được{' '}
-            <strong className="text-indigo-700">
+            Bạn đã hoàn thành{' '}
+            <strong className="text-blue-700 tabular-nums">
               {resumeDraft?.draft.practice_answers?.length || 0}/
               {resumeDraft?.set.questions.length || 0}
             </strong>{' '}
@@ -1025,10 +1144,10 @@ export function StudentDashboard({
             <button
               type="button"
               onClick={handleResumeContinue}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-blue-500"
             >
               <Clock className="h-3.5 w-3.5" />
-              Tiếp tục bản nháp
+              Tiếp tục làm bài
             </button>
           </div>
         </div>

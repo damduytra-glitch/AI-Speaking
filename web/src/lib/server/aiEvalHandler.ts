@@ -163,14 +163,18 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
   }
 
   // 4. Load server-side AI API key from global_settings (with env fallback)
-  let storedSettings: { gemini_api_key?: string; gemini_api_url?: string; gemini_model?: string } | null = null;
+  let storedSettings: {
+    llm_api_key?: string;
+    llm_api_url?: string;
+    llm_model?: string;
+  } | null = null;
   const settingsBearer = serviceRoleKey || (profile.role === 'admin' ? jwt : '');
   const settingsApiKeyHeader = serviceRoleKey || supabaseAnonKey;
 
   if (settingsBearer) {
     try {
       const gsRes = await fetchImpl(
-        `${supabaseUrl}/rest/v1/global_settings?id=eq.1&select=gemini_api_key,gemini_api_url,gemini_model&limit=1`,
+        `${supabaseUrl}/rest/v1/global_settings?id=eq.1&select=llm_api_key,llm_api_url,llm_model&limit=1`,
         {
           method: 'GET',
           headers: {
@@ -182,9 +186,9 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
       );
       if (gsRes.ok) {
         const gsRows = (await gsRes.json()) as Array<{
-          gemini_api_key?: string;
-          gemini_api_url?: string;
-          gemini_model?: string;
+          llm_api_key?: string;
+          llm_api_url?: string;
+          llm_model?: string;
         }>;
         storedSettings = Array.isArray(gsRows) ? gsRows[0] || null : null;
       }
@@ -194,12 +198,20 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
   }
 
   const defaultEndpoint = String(
-    storedSettings?.gemini_api_url || env.DEFAULT_GEMINI_ENDPOINT || DEFAULT_ENDPOINT,
+    storedSettings?.llm_api_url ||
+      env.DEFAULT_LLM_ENDPOINT ||
+      DEFAULT_ENDPOINT,
   ).trim();
   const defaultModel = String(
-    storedSettings?.gemini_model || env.DEFAULT_GEMINI_MODEL || DEFAULT_MODEL,
+    storedSettings?.llm_model ||
+      env.DEFAULT_LLM_MODEL ||
+      DEFAULT_MODEL,
   ).trim();
-  const storedApiKey = String(storedSettings?.gemini_api_key || env.GEMINI_API_KEY || '').trim();
+  const storedApiKey = String(
+    storedSettings?.llm_api_key ||
+      env.LLM_API_KEY ||
+      '',
+  ).trim();
 
   if (action === 'ping_test') {
     const draft =
@@ -225,7 +237,8 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
         body: JSON.stringify({
           model: testModel,
           messages: [{ role: 'user', content: 'Ping test. Reply with "OK".' }],
-          max_tokens: 10,
+          max_tokens: 16,
+          enable_thinking: false,
         }),
         signal: AbortSignal.timeout(20000),
       });
@@ -292,9 +305,10 @@ export async function handleAiEvalRequest(req: Request, deps: AiEvalDependencies
         model: defaultModel,
         messages: safeMessages,
         temperature,
-        max_tokens: 8192,
+        max_tokens: 2048,
+        enable_thinking: false,
       }),
-      signal: AbortSignal.timeout(90000),
+      signal: AbortSignal.timeout(45000),
     });
 
     if (!upstreamRes.ok) {
