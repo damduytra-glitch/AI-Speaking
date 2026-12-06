@@ -20,7 +20,6 @@ import {
   Trash2,
   Unlock,
 } from 'lucide-react';
-import { getSupabaseClient } from '@/lib/supabase';
 import {
   TASK_TYPES,
   addQuestion,
@@ -29,6 +28,7 @@ import {
   createQuestionSet,
   deleteQuestion,
   deleteQuestionSet,
+  fetchQuestionSetById,
   fetchQuestionSetsPage,
   fetchQuestions,
   fetchSetSubmissionsPage,
@@ -252,16 +252,11 @@ export function TeacherQuestionSetsView({ currentUser, onChanged }: TeacherQuest
       setSetPage(1);
       onChanged?.();
 
-      const client = getSupabaseClient();
-      const { data: clonedRow } = await client
-        .from('question_sets')
-        .select('id, teacher_id, title, description, level, exam_type, time_limit, is_published, created_at')
-        .eq('id', newId)
-        .maybeSingle();
+      const clonedRow = await fetchQuestionSetById(newId);
 
       if (clonedRow) {
         await handleOpenEditor({
-          ...(clonedRow as QuestionSet),
+          ...clonedRow,
           creator_name: currentUser.full_name,
           question_count: qs.question_count || 0,
         });

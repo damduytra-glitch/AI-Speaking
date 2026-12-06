@@ -1,16 +1,27 @@
+import { APP_CONFIG } from './apiClient';
 import { getAccessToken, getPublicRuntimeConfig } from './auth';
-import { APP_CONFIG } from './supabase';
 import type { AiEvalResult, DialogueTurn, PronunciationScores } from './types';
 
 export const DEFAULT_LLM_ENDPOINT = APP_CONFIG.DEFAULT_LLM_ENDPOINT || 'https://revidapi.com/v1/chat/completions';
 export const DEFAULT_LLM_MODEL = APP_CONFIG.DEFAULT_LLM_MODEL || 'deepseek-v4.1-flash';
+export const DEFAULT_LOCAL_API_URL = '/gpu';
+
+export function resolveEffectiveGpuUrl(dbApiUrl?: string | null): string {
+  const configuredLocal = (APP_CONFIG.SPEAKAI_API_URL || '').trim().replace(/\/+$/, '');
+  const dbClean = (dbApiUrl || '').trim().replace(/\/+$/, '');
+  const fallbackLocal = configuredLocal || DEFAULT_LOCAL_API_URL;
+  if (!dbClean || dbClean.includes('trycloudflare.com')) {
+    return fallbackLocal;
+  }
+  return dbClean;
+}
 
 let cachedRuntimeUrls: {
   apiUrl: string;
   llmApiUrl: string;
   llmModel: string;
 } = {
-  apiUrl: APP_CONFIG.SPEAKAI_API_URL || '',
+  apiUrl: resolveEffectiveGpuUrl(),
   llmApiUrl: DEFAULT_LLM_ENDPOINT,
   llmModel: DEFAULT_LLM_MODEL,
 };
@@ -44,13 +55,13 @@ export async function syncLlmConfigFromSupabase(force = false): Promise<{
             DEFAULT_LLM_MODEL
           ).trim();
           cachedRuntimeUrls = {
-            apiUrl: (data.api_url || cachedRuntimeUrls.apiUrl || '').trim().replace(/\/+$/, ''),
+            apiUrl: resolveEffectiveGpuUrl(data.api_url),
             llmApiUrl: endpoint,
             llmModel: model,
           };
         }
       } catch (err) {
-        console.warn('Lỗi lấy cấu hình AI Evaluator từ Supabase:', err);
+        console.warn('Lỗi lấy cấu hình AI Evaluator từ máy chủ:', err);
       } finally {
         runtimePromise = null;
       }
@@ -116,6 +127,7 @@ async function callAiProxy({ action, messages, temperature = 0.2, gpuUrlFallback
   if (shouldFallback && gpuBase) {
     const gpuRes = await fetch(`${gpuBase}/ai_eval`, {
       method: 'POST',
+      credentials: 'include',
       headers,
       body: bodyJson,
     });
@@ -366,12 +378,16 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
     ]
     : userContentText;
 
-  try {
+  const systemPrompt = buildExaminerSystemPrompt(taskType);
+
+  const runProxyEval = async (
+    payloadContent: typeof userMessageContent,
+  ): Promise<{ parsed: Record<string, unknown>; usedModel: string }> => {
     const data = await callAiProxy({
       action: 'eval_answer',
       messages: [
-        { role: 'system', content: buildExaminerSystemPrompt(taskType) },
-        { role: 'user', content: userMessageContent },
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: payloadContent },
       ],
       temperature: 0.2,
       gpuUrlFallback,
@@ -380,18 +396,37 @@ PR=${rawPronTotal.toFixed(1)}/9.0`;
     const rawContent = data.content || '';
     const usedModel = data.model || runtime.llmModel;
 
-    let parsed: Record<string, unknown> | null = null;
     try {
       const cleanJson = rawContent.replace(/```json/gi, '').replace(/```/g, '').trim();
-      parsed = JSON.parse(cleanJson) as Record<string, unknown>;
+      return {
+        parsed: JSON.parse(cleanJson) as Record<string, unknown>,
+        usedModel,
+      };
     } catch {
       const match = rawContent.match(/\{[\s\S]*\}/);
       if (match) {
-        parsed = JSON.parse(match[0]) as Record<string, unknown>;
-      } else {
-        throw new Error('Phản hồi từ AI không có cấu trúc JSON hợp lệ.');
+        return {
+          parsed: JSON.parse(match[0]) as Record<string, unknown>,
+          usedModel,
+        };
       }
+      throw new Error('Phản hồi từ AI không có cấu trúc JSON hợp lệ.');
     }
+  };
+
+  try {
+    let evalResult: { parsed: Record<string, unknown>; usedModel: string };
+    try {
+      evalResult = await runProxyEval(userMessageContent);
+    } catch (primaryErr) {
+      if (!isPictureTask) throw primaryErr;
+      // Fallback to text-only evaluation if the active LLM endpoint does not accept multimodal image_url payloads.
+      evalResult = await runProxyEval(
+        `${userContentText}\n[Lưu ý hệ thống: Model hiện tại không hỗ trợ đọc ảnh trực tiếp; hãy chấm điểm và góp ý dựa trên đề bài văn bản, ngữ pháp, từ vựng và độ trôi chảy.]`,
+      );
+    }
+
+    const { parsed, usedModel } = evalResult;
 
     const llmGrammar =
       taskType === 'read_aloud' ? null : roundToHalf(parsed.gra ?? parsed.score_grammar, 1.0, 9.0);

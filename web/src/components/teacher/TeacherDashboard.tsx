@@ -58,10 +58,10 @@ export function TeacherDashboard({
   const [pendingReviewCount, setPendingReviewCount] = useState(0);
 
   const refreshPendingReviewBadge = useCallback(async () => {
-    const cnt = await countPendingReviewsForTeacher();
+    const cnt = await countPendingReviewsForTeacher(currentUser.id, 'teacher');
     setPendingReviewCount(cnt);
     onPendingReviewCountChange?.(cnt);
-  }, [onPendingReviewCountChange]);
+  }, [currentUser.id, onPendingReviewCountChange]);
 
   useEffect(() => {
     void refreshPendingReviewBadge();
@@ -94,9 +94,11 @@ export function TeacherDashboard({
       setStats(st);
       setMyClasses(classesList);
 
-      const analytics = await fetchTeacherClassAnalytics(currentUser.id, studentIds).catch(
-        () => null,
-      );
+      const analytics = await fetchTeacherClassAnalytics(
+        currentUser.id,
+        studentIds,
+        classesList.map((c) => c.id),
+      ).catch(() => null);
       setClassAnalytics(analytics);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi tải dữ liệu tổng quan giáo viên', 'danger');

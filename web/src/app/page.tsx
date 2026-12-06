@@ -10,10 +10,8 @@ import {
   Info,
   Loader2,
   Mic,
-  ShieldAlert,
 } from 'lucide-react';
-import { isSupabaseConfigured, supabase } from '@/lib/supabase';
-import { signIn } from '@/lib/auth';
+import { getSession, signIn } from '@/lib/auth';
 import { translateAuthError } from '@/lib/utils';
 import { LiveAudioVisualizer, ScoreRingGauge } from '@/components/ui/AnalyticsCharts';
 import { useToast } from '@/components/ToastProvider';
@@ -34,17 +32,12 @@ export default function AuthLandingPage() {
       localStorage.removeItem('speakai_llm_key');
     }
 
-    if (!isSupabaseConfigured || !supabase) {
-      setCheckingSession(false);
-      return;
-    }
-
     let cancelled = false;
     (async () => {
       try {
-        const { data } = await supabase.auth.getSession();
+        const session = await getSession();
         if (cancelled) return;
-        if (data?.session) {
+        if (session?.user) {
           router.replace('/dashboard');
           return;
         }
@@ -63,10 +56,6 @@ export default function AuthLandingPage() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
-    if (!isSupabaseConfigured) {
-      setLoginError('Hệ thống đang bảo trì kết nối. Vui lòng thử lại sau.');
-      return;
-    }
     setLoginLoading(true);
     try {
       await signIn({ email: loginEmail.trim(), password: loginPassword });
@@ -175,18 +164,6 @@ export default function AuthLandingPage() {
               </p>
             </div>
 
-            {!isSupabaseConfigured && (
-              <div className="flex items-start gap-3 rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-800">
-                <ShieldAlert className="mt-0.5 size-5 shrink-0 text-amber-600" />
-                <div>
-                  <div className="font-semibold text-amber-900">Hệ thống đang bảo trì kết nối</div>
-                  <p className="mt-1 leading-relaxed text-pretty">
-                    Kết nối dữ liệu hiện đang tạm gián đoạn. Vui lòng quay lại sau ít phút.
-                  </p>
-                </div>
-              </div>
-            )}
-
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-slate-700">
@@ -237,7 +214,7 @@ export default function AuthLandingPage() {
 
               <button
                 type="submit"
-                disabled={loginLoading || !isSupabaseConfigured}
+                disabled={loginLoading}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50 transition-colors duration-150"
               >
                 {loginLoading ? (

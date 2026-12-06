@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Edit3,
   FileSpreadsheet,
   Languages,
   Loader2,
@@ -29,6 +30,7 @@ import {
   fetchAssignableQuestionSets,
   fetchClassWorkspaceBundle,
   saveLessonAttendanceBulk,
+  updateAssignment,
   updateLesson,
   type ClassWorkspaceBundle,
 } from '@/lib/classes';
@@ -41,7 +43,9 @@ import { StudentRecordModal } from '@/components/StudentRecordModal';
 import { useToast } from '@/components/ToastProvider';
 import type {
   Assessment,
+  AssignmentRecord,
   AttendanceStatus,
+  ClassMemberStatus,
   ClassroomAnalysisRecord,
   LessonRecord,
   LessonStatus,
@@ -67,6 +71,20 @@ const ATTENDANCE_LABELS: Record<AttendanceStatus, { label: string; cls: string }
   absent: { label: 'Vắng', cls: 'border-rose-200 bg-rose-50 text-rose-700' },
   excused: { label: 'Có phép', cls: 'border-slate-200 bg-slate-100 text-slate-700' },
 };
+
+const MEMBER_STATUS_LABELS: Record<ClassMemberStatus, { label: string; cls: string }> = {
+  active: { label: 'Đang học', cls: 'border-blue-200 bg-blue-50 text-blue-700' },
+  completed: { label: 'Hoàn thành', cls: 'border-emerald-200 bg-emerald-50 text-emerald-700' },
+  dropped: { label: 'Ngừng học', cls: 'border-slate-200 bg-slate-100 text-slate-500' },
+};
+
+function toDateTimeLocalInput(iso?: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 export function ClassWorkspaceView({
   classId,
@@ -100,6 +118,7 @@ export function ClassWorkspaceView({
 
   // Assignment modal state
   const [asgModalOpen, setAsgModalOpen] = useState(false);
+  const [editingAssignment, setEditingAssignment] = useState<AssignmentRecord | null>(null);
   const [availableSets, setAvailableSets] = useState<QuestionSet[]>([]);
   const [asgSetId, setAsgSetId] = useState('');
   const [asgTitle, setAsgTitle] = useState('');
@@ -136,6 +155,10 @@ export function ClassWorkspaceView({
   const students = useMemo(
     () => (bundle?.members || []).filter((m) => m.member_role === 'student' && m.profile),
     [bundle?.members],
+  );
+  const activeStudents = useMemo(
+    () => students.filter((m) => m.status !== 'dropped'),
+    [students],
   );
   const teachers = useMemo(
     () =>
@@ -221,7 +244,7 @@ export function ClassWorkspaceView({
         .map((a) => [a.student_id, a]),
     );
     const nextDraft: Record<string, { status: AttendanceStatus; note: string }> = {};
-    for (const m of students) {
+    for (const m of activeStudents) {
       const ex = existingMap.get(m.user_id);
       nextDraft[m.user_id] = {
         status: ex?.status || 'present',
@@ -253,7 +276,17 @@ export function ClassWorkspaceView({
   };
 
   // Assignments
+  const loadAssignableSets = async () => {
+    try {
+      const sets = await fetchAssignableQuestionSets();
+      setAvailableSets(sets);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Không thể tải kho bộ đề', 'danger');
+    }
+  };
+
   const openCreateAssignment = async () => {
+    setEditingAssignment(null);
     setAsgModalOpen(true);
     setAsgTitle('');
     setAsgInstructions('');
@@ -263,36 +296,70 @@ export function ClassWorkspaceView({
     setAsgMinBand(bundle?.classInfo.target_band ? String(bundle.classInfo.target_band) : '');
     setAsgLessonId('');
     setAsgSetId('');
-    try {
-      const sets = await fetchAssignableQuestionSets();
-      setAvailableSets(sets);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Không thể tải kho bộ đề', 'danger');
-    }
+    await loadAssignableSets();
+  };
+
+  const openEditAssignment = async (a: AssignmentRecord) => {
+    setEditingAssignment(a);
+    setAsgModalOpen(true);
+    setAsgTitle(a.title);
+    setAsgInstructions(a.instructions || '');
+    setAsgMode(a.mode || 'practice');
+    setAsgDueAt(toDateTimeLocalInput(a.due_at));
+    setAsgMaxAttempts(a.max_attempts || 0);
+    setAsgMinBand(a.min_band_target != null ? String(a.min_band_target) : '');
+    setAsgLessonId(a.lesson_id || '');
+    setAsgSetId(a.set_id);
+    await loadAssignableSets();
   };
 
   const handleSaveAssignment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!asgSetId || !asgTitle.trim()) return;
+    const chosenSet = availableSets.find((s) => s.id === asgSetId);
+    if (
+      chosenSet &&
+      (chosenSet.question_count || 0) === 0 &&
+      (!editingAssignment || editingAssignment.set_id !== asgSetId)
+    ) {
+      showToast('Không thể giao bộ đề chưa có câu hỏi (0 câu). Vui lòng thêm câu hỏi trước.', 'danger');
+      return;
+    }
+
     setSavingAsg(true);
     try {
-      await createAssignment({
-        class_id: classId,
-        lesson_id: asgLessonId || null,
-        set_id: asgSetId,
-        title: asgTitle.trim(),
-        instructions: asgInstructions.trim() || null,
-        mode: asgMode,
-        due_at: asgDueAt ? new Date(asgDueAt).toISOString() : null,
-        max_attempts: asgMaxAttempts,
-        min_band_target: asgMinBand ? Number(asgMinBand) : null,
-        assigned_by: currentUser.id,
-      });
-      showToast('Đã giao bài tập cho lớp!', 'success');
+      if (editingAssignment) {
+        await updateAssignment(editingAssignment.id, {
+          lesson_id: asgLessonId || null,
+          set_id: asgSetId,
+          title: asgTitle.trim(),
+          instructions: asgInstructions.trim() || null,
+          mode: asgMode,
+          due_at: asgDueAt ? new Date(asgDueAt).toISOString() : null,
+          max_attempts: asgMaxAttempts,
+          min_band_target: asgMinBand ? Number(asgMinBand) : null,
+        });
+        showToast('Đã cập nhật thông tin bài tập.', 'success');
+      } else {
+        await createAssignment({
+          class_id: classId,
+          lesson_id: asgLessonId || null,
+          set_id: asgSetId,
+          title: asgTitle.trim(),
+          instructions: asgInstructions.trim() || null,
+          mode: asgMode,
+          due_at: asgDueAt ? new Date(asgDueAt).toISOString() : null,
+          max_attempts: asgMaxAttempts,
+          min_band_target: asgMinBand ? Number(asgMinBand) : null,
+          assigned_by: currentUser.id,
+        });
+        showToast('Đã giao bài tập cho lớp!', 'success');
+      }
       setAsgModalOpen(false);
+      setEditingAssignment(null);
       await loadWorkspace();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Lỗi giao bài tập', 'danger');
+      showToast(err instanceof Error ? err.message : 'Lỗi lưu bài tập', 'danger');
     } finally {
       setSavingAsg(false);
     }
@@ -449,8 +516,8 @@ export function ClassWorkspaceView({
                 <Users className="size-5" />
               </div>
               <div>
-                <div className="text-2xl font-bold text-slate-900 tabular-nums">{students.length}</div>
-                <div className="text-xs text-slate-500">Học viên lớp</div>
+                <div className="text-2xl font-bold text-slate-900 tabular-nums">{activeStudents.length}</div>
+                <div className="text-xs text-slate-500">Học viên đang học</div>
               </div>
             </div>
 
@@ -706,7 +773,7 @@ export function ClassWorkspaceView({
                             </span>
                           )}
                           <span className="tabular-nums">
-                            Điểm danh: <strong className="text-slate-800">{presentCount}/{students.length}</strong>
+                            Điểm danh: <strong className="text-slate-800">{presentCount}/{activeStudents.length}</strong>
                           </span>
                           {lAnalyses.length > 0 && (
                             <span className="text-blue-600 font-medium tabular-nums">
@@ -815,7 +882,7 @@ export function ClassWorkspaceView({
               <div className="grid gap-3 md:grid-cols-2">
                 {bundle.assignments.map((a) => {
                   const submittedCount = bundle.studentRows.filter(
-                    (r) => r.cells[a.id]?.status !== 'not_submitted',
+                    (r) => r.memberStatus !== 'dropped' && r.cells[a.id]?.status !== 'not_submitted',
                   ).length;
                   return (
                     <div key={a.id} className="section-card !p-4 flex items-start justify-between gap-3">
@@ -848,18 +915,28 @@ export function ClassWorkspaceView({
                           </span>
                           <span>·</span>
                           <span className="font-semibold text-blue-600">
-                            Đã nộp: {submittedCount}/{students.length}
+                            Đã nộp: {submittedCount}/{activeStudents.length}
                           </span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteAssignment(a.id, a.title)}
-                        aria-label={`Xóa bài tập ${a.title}`}
-                        className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-600 hover:bg-rose-100 transition-colors duration-150 shrink-0"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditAssignment(a)}
+                          aria-label={`Sửa bài tập ${a.title}`}
+                          className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50 transition-colors duration-150 shrink-0"
+                        >
+                          <Edit3 className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteAssignment(a.id, a.title)}
+                          aria-label={`Xóa bài tập ${a.title}`}
+                          className="rounded-lg border border-rose-200 bg-rose-50 p-1.5 text-rose-600 hover:bg-rose-100 transition-colors duration-150 shrink-0"
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -963,10 +1040,14 @@ export function ClassWorkspaceView({
             </div>
           ) : (
             <div className="grid gap-3 md:grid-cols-2">
-              {bundle.studentRows.map((row) => (
+              {bundle.studentRows.map((row) => {
+                const memMeta = MEMBER_STATUS_LABELS[row.memberStatus] || MEMBER_STATUS_LABELS.active;
+                return (
                 <div
                   key={row.student.id}
-                  className="rounded-xl border border-slate-200 bg-white p-4 space-y-3"
+                  className={`rounded-xl border border-slate-200 bg-white p-4 space-y-3 ${
+                    row.memberStatus === 'dropped' ? 'opacity-75 bg-slate-50/70' : ''
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
@@ -982,15 +1063,20 @@ export function ClassWorkspaceView({
                         <div className="truncate text-xs text-slate-500">{row.student.email}</div>
                       </div>
                     </div>
-                    <span
-                      className={`rounded-md border px-2 py-0.5 text-[11px] font-medium shrink-0 ${
-                        row.student.voice_enrolled
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                          : 'border-amber-200 bg-amber-50 text-amber-800'
-                      }`}
-                    >
-                      {row.student.voice_enrolled ? 'Có mẫu giọng' : 'Chưa có giọng'}
-                    </span>
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                      <span className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${memMeta.cls}`}>
+                        {memMeta.label}
+                      </span>
+                      <span
+                        className={`rounded-md border px-2 py-0.5 text-[11px] font-medium shrink-0 ${
+                          row.student.voice_enrolled
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : 'border-amber-200 bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {row.student.voice_enrolled ? 'Có mẫu giọng' : 'Chưa có giọng'}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-3 gap-2 text-center text-xs">
@@ -1024,7 +1110,8 @@ export function ClassWorkspaceView({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1255,11 +1342,11 @@ export function ClassWorkspaceView({
           </>
         }
       >
-        {students.length === 0 ? (
-          <p className="py-8 text-center text-sm text-slate-500">Lớp chưa có học viên để điểm danh.</p>
+        {activeStudents.length === 0 ? (
+          <p className="py-8 text-center text-sm text-slate-500">Lớp chưa có học viên đang học để điểm danh.</p>
         ) : (
           <div className="space-y-2.5">
-            {students.map((m) => {
+            {activeStudents.map((m) => {
               const cur = attendanceDraft[m.user_id] || { status: 'present' as AttendanceStatus, note: '' };
               return (
                 <div
@@ -1300,12 +1387,15 @@ export function ClassWorkspaceView({
         )}
       </Modal>
 
-      {/* MODAL: CREATE ASSIGNMENT */}
+      {/* MODAL: CREATE / EDIT ASSIGNMENT */}
       <Modal
         open={asgModalOpen}
-        onClose={() => setAsgModalOpen(false)}
+        onClose={() => {
+          setAsgModalOpen(false);
+          setEditingAssignment(null);
+        }}
         maxWidthClass="max-w-lg"
-        title="Giao Bài tập Speaking cho lớp"
+        title={editingAssignment ? 'Chỉnh sửa Bài tập Speaking' : 'Giao Bài tập Speaking cho lớp'}
       >
         <form onSubmit={handleSaveAssignment} className="space-y-4">
           <div>
@@ -1324,12 +1414,17 @@ export function ClassWorkspaceView({
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
             >
               <option value="">-- Chọn bộ đề --</option>
-              {availableSets.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.title} ({getExamTypeName(s.exam_type)} · {s.question_count || 0} câu
-                  {s.is_published ? '' : ' · Riêng tư'})
-                </option>
-              ))}
+              {availableSets.map((s) => {
+                const qCount = s.question_count || 0;
+                const isEmptySet = qCount === 0;
+                return (
+                  <option key={s.id} value={s.id} disabled={isEmptySet && s.id !== asgSetId}>
+                    {s.title} ({getExamTypeName(s.exam_type)} · {qCount} câu
+                    {isEmptySet ? ' · Chưa có câu hỏi' : ''}
+                    {s.is_published ? '' : ' · Riêng tư'})
+                  </option>
+                );
+              })}
             </select>
           </div>
 
@@ -1439,7 +1534,10 @@ export function ClassWorkspaceView({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setAsgModalOpen(false)}
+              onClick={() => {
+                setAsgModalOpen(false);
+                setEditingAssignment(null);
+              }}
               className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Hủy
@@ -1450,7 +1548,7 @@ export function ClassWorkspaceView({
               className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
             >
               {savingAsg && <Loader2 className="size-3.5 animate-spin" />}
-              Giao bài tập
+              {editingAssignment ? 'Cập nhật bài tập' : 'Giao bài tập'}
             </button>
           </div>
         </form>

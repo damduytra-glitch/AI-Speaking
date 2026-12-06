@@ -3,18 +3,19 @@
 # ============================================================
 .env
 .env.*
+.env.*.local
 !.env.example
+!.env.prod.example
 web/.env.local
 web/.next/
 web/node_modules/
 web/out/
 web/tsconfig.tsbuildinfo
 web/next-env.d.ts
-kaggle.json
-.kaggle/
 *.pem
 *.key
-
+.agents/
+skills-lock.json
 # ============================================================
 # Pretrained Models, Checkpoints & Large Binary Weights
 # ============================================================
@@ -32,17 +33,12 @@ web/models/
 *.ckpt
 
 # ============================================================
-# Datasets, Audio Uploads & Generated Outputs
+# Generated Uploads, Logs & Temp Files
 # ============================================================
-data/speechocean762/
-data/l2-arctic/
-sample_audio/
+uploads/
 web/uploads/
-speaker-diarize/audio_split/
-speaker-diarize/logs/
-docs/*.docx
-kaggle/*.pdf
 logs/
+certbot/
 *.log
 *.tmp
 tmp_*/
@@ -50,10 +46,13 @@ tmp_*/
 *.tar
 *.tar.gz
 *.tgz
+*.sql.gz
+*.db
+*.sqlite*
 nul
 
 # ============================================================
-# Python Environments, Caches & Build Artifacts
+# Python Environments & Caches
 # ============================================================
 __pycache__/
 *.py[cod]
@@ -65,7 +64,6 @@ dist/
 venv/
 venv_dfn/
 .pytest_cache/
-speaker-diarize/.pytest_cache/
 .mypy_cache/
 .ruff_cache/
 torch_hub/
@@ -75,14 +73,11 @@ hf_cache/
 # ============================================================
 # Local Workspace & OS / IDE Files
 # ============================================================
-thesis-generator/
 .DS_Store
 Thumbs.db
 desktop.ini
 .vscode/
 .idea/
-output/
 scratch/
-docs/
-scripts/
-.agent/
+.docker-wsl/
+backups/

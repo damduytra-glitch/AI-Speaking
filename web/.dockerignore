@@ -1,0 +1,7 @@
+node_modules
+.next
+.env
+.env.*
+.docker-wsl
+.agents
+*.md

@@ -125,9 +125,7 @@ def _parse_dtype(name: Optional[str], device: torch.device) -> torch.dtype:
 
 class WhisperTranscriber:
     """
-    Bilingual Whisper ASR (EN/VI) — default: openai/whisper-large-v3-turbo (128-mel).
-    Restricts language detection to allowed_languages (default: ('en', 'vi'))
-    and returns both acoustic probabilities and combined Vietnamese percentage.
+    English Whisper ASR — default: openai/whisper-large-v3-turbo (128-mel).
     """
 
     def __init__(
@@ -135,7 +133,6 @@ class WhisperTranscriber:
         model_name: str = WHISPER_DEFAULT_MODEL,
         language: str = "auto",
         device: Optional[str] = None,
-        load_progress: Optional[Any] = None,
         torch_dtype: Optional[str] = "float16",
         max_new_tokens: int = 440,
         asr_config: Optional[Dict[str, Any]] = None,
@@ -162,21 +159,18 @@ class WhisperTranscriber:
         self.model_name = _resolve_whisper_model_name(model_name)
         self.max_new_tokens = max_new_tokens
         self.beam_size = int(asr_cfg.get("beam_size", 4))
-        dtype = _parse_dtype(torch_dtype, self.device)
+        cuda_pref_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._cuda_dtype = _parse_dtype(torch_dtype, cuda_pref_device)
+        dtype = self._cuda_dtype if torch.cuda.is_available() else torch.float32
 
         is_local = bool(self.model_name and os.path.isdir(self.model_name))
-        if load_progress is not None:
-            load_progress.start("whisper_proc", self.model_name)
         proc_kw = {"local_files_only": True} if is_local else {}
         self.processor = WhisperProcessor.from_pretrained(self.model_name, **proc_kw)
-        if load_progress is not None:
-            load_progress.finish("whisper_proc", self.model_name)
-            load_progress.start("whisper_model", self.model_name)
 
         load_kw: Dict[str, Any] = {}
         if is_local:
             load_kw["local_files_only"] = True
-        if self.device.type == "cuda" and dtype != torch.float32:
+        if dtype != torch.float32:
             load_kw["torch_dtype"] = dtype
         try:
             import accelerate  # noqa: F401
@@ -187,11 +181,25 @@ class WhisperTranscriber:
         self.model = WhisperForConditionalGeneration.from_pretrained(self.model_name, **load_kw)
         if getattr(self.model, "generation_config", None) is not None:
             self.model.generation_config.max_length = None
-        self.model.to(self.device)
+        target_dtype = self._cuda_dtype if (self.device.type == "cuda" or torch.cuda.is_available()) else torch.float32
+        self.model.to(device=self.device, dtype=target_dtype)
         self.model.eval()
 
-        if load_progress is not None:
-            load_progress.finish("whisper_model", self.model_name)
+    def to(self, device: str | torch.device) -> "WhisperTranscriber":
+        """Move Whisper model between GPU and CPU while keeping float16 weights compact."""
+        target = torch.device(device)
+        if target.type == "cuda" and not torch.cuda.is_available():
+            target = torch.device("cpu")
+        if target.type == "cpu":
+            park_dtype = self._cuda_dtype if torch.cuda.is_available() else torch.float32
+            if self.device != target or self.model.dtype != park_dtype:
+                self.model.to(device=target, dtype=park_dtype)
+                self.device = target
+        else:
+            if self.device != target or self.model.dtype != self._cuda_dtype:
+                self.model.to(device=target, dtype=self._cuda_dtype)
+                self.device = target
+        return self
 
     def _get_allowed_lang_token_ids(self) -> Dict[str, int]:
         gen_cfg = getattr(self.model, "generation_config", None)
@@ -369,6 +377,10 @@ class WhisperTranscriber:
         from infer.lang_id import compute_vietnamese_percent, text_looks_vietnamese
 
         target_mode = (language_override or self.language or "auto").strip().lower()
+        # Ensure weights are float32 if executing directly on CPU
+        if self.device.type == "cpu" and getattr(self.model, "dtype", None) == torch.float16:
+            self.model.to(dtype=torch.float32)
+
         inputs = self.processor(wav.numpy(), sampling_rate=WHISPER_SR, return_tensors="pt")
         model_dtype = getattr(self.model, "dtype", None)
         if model_dtype is not None:
@@ -543,7 +555,6 @@ def reset_transcriber() -> None:
 
 
 def get_transcriber(
-    load_progress: Optional[Any] = None,
     device: Optional[str] = None,
     asr_config: Optional[Dict[str, Any]] = None,
 ) -> WhisperTranscriber:
@@ -560,14 +571,12 @@ def get_transcriber(
         try:
             asr = asr_config if asr_config is not None else _load_asr_config()
             target_device = device or asr.get("device")
-            engine = str(asr.get("engine", "")).strip().lower()
             model_name = str(asr.get("model_name", "")).strip()
 
             _transcriber = WhisperTranscriber(
                 model_name=model_name or WHISPER_DEFAULT_MODEL,
                 language=asr.get("language", "auto"),
                 device=target_device,
-                load_progress=load_progress,
                 torch_dtype=asr.get("torch_dtype", "float16"),
                 max_new_tokens=int(asr.get("max_new_tokens", 440)),
                 asr_config=asr,
@@ -575,8 +584,6 @@ def get_transcriber(
             )
         except Exception as exc:
             _transcriber_error = str(exc)
-            if load_progress is not None:
-                load_progress.fail_running(str(exc))
             raise RuntimeError(_transcriber_error) from exc
         return _transcriber
 

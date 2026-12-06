@@ -1133,7 +1133,8 @@ export function ClassroomTimelineStrip({
             </span>
           )}
           <span className="inline-flex items-center gap-1.5">
-            <span className="size-2.5 rounded-sm bg-slate-200 border border-slate-300" /> Khoảng lặng (nghe được)
+            <span className="size-2.5 rounded-sm bg-slate-200 border border-slate-300" />{' '}
+            {audioUrl ? 'Khoảng lặng (nghe được)' : 'Khoảng lặng'}
           </span>
         </div>
       </div>

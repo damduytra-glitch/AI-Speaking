@@ -1,17 +1,11 @@
-import {
-  extractRelatedCount,
-  getRangeForPage,
-  sanitizePostgrestFilterTerm,
-  type PaginatedResult,
-} from './pagination';
-import { getSupabaseClient } from './supabase';
+import { apiFetch } from './apiClient';
+import type { PaginatedResult } from './pagination';
 import type {
   ExamType,
   PracticeSession,
   Question,
   QuestionLevel,
   QuestionSet,
-  SignupTeacher,
   TaskType,
 } from './types';
 
@@ -193,7 +187,6 @@ function decodeMetaHint(hintValue?: string | null): { task_type: TaskType | null
 }
 
 export async function fetchQuestionSetsPage({
-  currentUserId,
   scope = 'mine',
   page = 1,
   pageSize = 9,
@@ -201,7 +194,7 @@ export async function fetchQuestionSetsPage({
   level = '',
   publishFilter = '',
 }: {
-  currentUserId: string;
+  currentUserId?: string;
   scope?: 'mine' | 'others';
   page?: number;
   pageSize?: number;
@@ -209,134 +202,47 @@ export async function fetchQuestionSetsPage({
   level?: string;
   publishFilter?: '' | 'published' | 'draft';
 }): Promise<PaginatedResult<QuestionSet>> {
-  const client = getSupabaseClient();
-  const { from, to, safePage, safeSize } = getRangeForPage(page, pageSize);
-  const term = sanitizePostgrestFilterTerm(search);
-
-  let matchingTeacherIds: string[] = [];
-  if (term && scope === 'others') {
-    try {
-      const { data: teachersData } = await client.rpc('get_signup_teachers');
-      const lowered = term.toLowerCase();
-      matchingTeacherIds = ((teachersData as SignupTeacher[]) || [])
-        .filter((t) => t.id !== currentUserId && (t.full_name || '').toLowerCase().includes(lowered))
-        .map((t) => t.id)
-        .slice(0, 50);
-    } catch {
-      matchingTeacherIds = [];
-    }
-  }
-
-  const executeQuery = async (withAllowedColumn: boolean, useCountRel: boolean) => {
-    const countRel = useCountRel ? 'questions(count)' : 'questions(id)';
-    const cols = withAllowedColumn
-      ? `
-        id, teacher_id, title, description, level, exam_type, time_limit, is_published, created_at,
-        allowed_teacher_ids,
-        creator:profiles!teacher_id(id, full_name, email),
-        ${countRel}
-      `
-      : `
-        id, teacher_id, title, description, level, exam_type, time_limit, is_published, created_at,
-        creator:profiles!teacher_id(id, full_name, email),
-        ${countRel}
-      `;
-
-    let query = client
-      .from('question_sets')
-      .select(cols, { count: 'exact' })
-      .order('created_at', { ascending: false });
-
-    if (scope === 'mine') {
-      query = query.eq('teacher_id', currentUserId);
-      if (publishFilter === 'published') query = query.eq('is_published', true);
-      if (publishFilter === 'draft') query = query.eq('is_published', false);
-    } else {
-      query = query.neq('teacher_id', currentUserId).eq('is_published', true);
-    }
-
-    if (level) query = query.eq('level', level);
-
-    if (term) {
-      const clauses = [`title.ilike.%${term}%`, `description.ilike.%${term}%`];
-      if (matchingTeacherIds.length > 0) {
-        clauses.push(`teacher_id.in.(${matchingTeacherIds.join(',')})`);
-      }
-      query = query.or(clauses.join(','));
-    }
-
-    return query.range(from, to);
-  };
-
-  let res = await executeQuery(true, true);
-  if (res.error) {
-    const msg = res.error.message || '';
-    if (msg.includes('allowed_teacher_ids')) {
-      res = await executeQuery(false, true);
-      if (res.error) {
-        res = await executeQuery(false, false);
-      }
-    } else {
-      res = await executeQuery(true, false);
-      if (res.error && res.error.message?.includes('allowed_teacher_ids')) {
-        res = await executeQuery(false, false);
-      }
-    }
-  }
-
-  if (res.error) throw res.error;
-
-  const items = ((res.data as unknown as QuestionSet[]) || []).map((qs) => ({
-    ...qs,
-    allowed_teacher_ids: Array.isArray(qs.allowed_teacher_ids) ? qs.allowed_teacher_ids : [],
-    exam_type: (qs.exam_type || 'general') as ExamType,
-    time_limit: qs.time_limit || 0,
-    creator_name: qs.creator?.full_name || 'Giáo viên',
-    creator_email: qs.creator?.email || '',
-    question_count: extractRelatedCount(qs.questions),
-  }));
-
-  return {
-    items,
-    total: res.count || 0,
-    page: safePage,
-    pageSize: safeSize,
-  };
+  const params = new URLSearchParams({
+    mode: 'sets',
+    scope,
+    page: String(page),
+    pageSize: String(pageSize),
+    search,
+    level,
+    publishFilter,
+  });
+  return apiFetch<PaginatedResult<QuestionSet>>(`/api/question-sets?${params.toString()}`, {
+    cache: 'no-store',
+  });
 }
 
 export async function fetchSetSubmissionsPage(
   setId: string,
   { page = 1, pageSize = 8 }: { page?: number; pageSize?: number } = {},
 ): Promise<PaginatedResult<PracticeSession>> {
-  const client = getSupabaseClient();
-  const { from, to, safePage, safeSize } = getRangeForPage(page, pageSize);
+  const params = new URLSearchParams({
+    sub: 'submissions',
+    page: String(page),
+    pageSize: String(pageSize),
+  });
+  return apiFetch<PaginatedResult<PracticeSession>>(
+    `/api/question-sets/${encodeURIComponent(setId)}?${params.toString()}`,
+    { cache: 'no-store' },
+  );
+}
 
-  const { data, count, error } = await client
-    .from('practice_sessions')
-    .select(
-      `
-      id, student_id, set_id, mode, status, score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical, exam_band, teacher_comment, started_at, completed_at,
-      student:profiles!student_id(id, full_name, email),
-      question_set:question_sets(id, title, level, exam_type)
-    `,
-      { count: 'exact' },
-    )
-    .eq('set_id', setId)
-    .in('status', ['completed', 'reviewed'])
-    .order('completed_at', { ascending: false, nullsFirst: false })
-    .range(from, to);
-
-  if (error) throw error;
-  return {
-    items: (data as unknown as PracticeSession[]) || [],
-    total: count || 0,
-    page: safePage,
-    pageSize: safeSize,
-  };
+export async function fetchQuestionSetById(setId: string): Promise<QuestionSet | null> {
+  try {
+    return await apiFetch<QuestionSet>(`/api/question-sets/${encodeURIComponent(setId)}`, {
+      cache: 'no-store',
+    });
+  } catch {
+    return null;
+  }
 }
 
 export async function createQuestionSet(
-  teacherId: string,
+  _teacherId: string,
   {
     title,
     description,
@@ -351,84 +257,62 @@ export async function createQuestionSet(
     time_limit?: number;
   },
 ): Promise<QuestionSet> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('question_sets')
-    .insert({
-      teacher_id: teacherId,
+  return apiFetch<QuestionSet>('/api/question-sets', {
+    method: 'POST',
+    body: JSON.stringify({
       title,
       description: description || '',
       level: level || 'intermediate',
       exam_type: exam_type || 'general',
       time_limit: time_limit ? Number(time_limit) : 0,
-      allowed_teacher_ids: [],
-    })
-    .select()
-    .single();
-  if (error) throw error;
-  return data as QuestionSet;
+    }),
+  });
 }
 
 export async function updateQuestionSet(setId: string, updates: Partial<QuestionSet>): Promise<void> {
-  const client = getSupabaseClient();
   const rest = { ...updates };
   delete rest.teacher_id;
   delete rest.id;
   delete rest.created_at;
   delete rest.creator;
   delete rest.questions;
-  const { error } = await client.from('question_sets').update(rest).eq('id', setId);
-  if (error) throw error;
+  await apiFetch(`/api/question-sets/${encodeURIComponent(setId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(rest),
+  });
 }
 
 export async function cloneQuestionSet(sourceSetId: string): Promise<string> {
-  const client = getSupabaseClient();
-  const { data, error } = await client.rpc('clone_question_set', {
-    p_source_set_id: sourceSetId,
+  const res = await apiFetch<{ id: string }>(`/api/question-sets/${encodeURIComponent(sourceSetId)}`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'clone' }),
   });
-  if (error) throw error;
-  return String(data);
+  return String(res.id);
 }
 
 export async function deleteQuestionSet(setId: string): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client.from('question_sets').delete().eq('id', setId);
-  if (error) throw error;
+  await apiFetch(`/api/question-sets/${encodeURIComponent(setId)}`, { method: 'DELETE' });
 }
 
 export async function togglePublishSet(
   setId: string,
   isPublished: boolean,
 ): Promise<{ id: string; is_published: boolean }> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('question_sets')
-    .update({ is_published: isPublished })
-    .eq('id', setId)
-    .select('id, is_published')
-    .maybeSingle();
-
-  if (error) {
-    const { error: fallbackErr } = await client
-      .from('question_sets')
-      .update({ is_published: isPublished })
-      .eq('id', setId);
-    if (fallbackErr) throw fallbackErr;
-    return { id: setId, is_published: isPublished };
-  }
-  return (data as { id: string; is_published: boolean }) || { id: setId, is_published: isPublished };
+  return apiFetch<{ id: string; is_published: boolean }>(
+    `/api/question-sets/${encodeURIComponent(setId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ is_published: isPublished }),
+    },
+  );
 }
 
 export async function fetchQuestions(setId: string): Promise<Question[]> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('questions')
-    .select('*')
-    .eq('set_id', setId)
-    .order('order_num', { ascending: true });
-  if (error) throw error;
-
-  return ((data as Question[]) || []).map((q) => {
+  const data = await apiFetch<{ questions?: Question[] }>(
+    `/api/question-sets/${encodeURIComponent(setId)}`,
+    { cache: 'no-store' },
+  );
+  return (data.questions || []).map((q) => {
     const meta = decodeMetaHint(q.hint);
     return {
       ...q,
@@ -466,61 +350,37 @@ export async function addQuestion(
     hint?: string | null;
   },
 ): Promise<Question> {
-  const client = getSupabaseClient();
   const tType: TaskType = task_type || 'short_qa';
-  const payload: Record<string, unknown> = {
-    set_id: setId,
-    question_text,
-    reference_text: reference_text || null,
-    image_url: image_url || null,
-    hint: encodeMetaHint(tType, hint),
-    order_num: order_num || 1,
-    part_title: part_title || null,
-    prep_time: prep_time ?? 15,
-    response_time: response_time ?? 45,
-    task_type: tType,
-  };
-
-  const { data, error } = await client.from('questions').insert(payload).select().single();
-  if (!error) return { ...(data as Question), task_type: (data as Question).task_type || tType, hint: hint || null };
-
-  if (error.message?.includes('image_url') || error.message?.includes('task_type')) {
-    if (error.message.includes('image_url')) delete payload.image_url;
-    if (error.message.includes('task_type')) delete payload.task_type;
-    const { data: retryData, error: retryErr } = await client.from('questions').insert(payload).select().single();
-    if (retryErr) throw retryErr;
-    return {
-      ...(retryData as Question),
-      task_type: tType,
+  const data = await apiFetch<Question>(`/api/question-sets/${encodeURIComponent(setId)}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      question_text,
+      reference_text: reference_text || null,
       image_url: image_url || null,
-      hint: hint || null,
-    };
-  }
-  throw error;
+      hint: encodeMetaHint(tType, hint),
+      order_num: order_num || 1,
+      part_title: part_title || null,
+      prep_time: prep_time ?? 15,
+      response_time: response_time ?? 45,
+      task_type: tType,
+    }),
+  });
+  return { ...data, task_type: data.task_type || tType, hint: hint || null };
 }
 
 export async function updateQuestion(questionId: string, updates: Partial<Question>): Promise<void> {
-  const client = getSupabaseClient();
   const safeUpdates: Record<string, unknown> = { ...updates };
   if (updates.task_type) {
     safeUpdates.hint = encodeMetaHint(updates.task_type, updates.hint);
   }
-  const { error } = await client.from('questions').update(safeUpdates).eq('id', questionId);
-  if (!error) return;
-  if (error.message?.includes('image_url') || error.message?.includes('task_type')) {
-    if (error.message.includes('image_url')) delete safeUpdates.image_url;
-    if (error.message.includes('task_type')) delete safeUpdates.task_type;
-    const { error: retryErr } = await client.from('questions').update(safeUpdates).eq('id', questionId);
-    if (retryErr) throw retryErr;
-    return;
-  }
-  throw error;
+  await apiFetch(`/api/questions/${encodeURIComponent(questionId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(safeUpdates),
+  });
 }
 
 export async function deleteQuestion(questionId: string): Promise<void> {
-  const client = getSupabaseClient();
-  const { error } = await client.from('questions').delete().eq('id', questionId);
-  if (error) throw error;
+  await apiFetch(`/api/questions/${encodeURIComponent(questionId)}`, { method: 'DELETE' });
 }
 
 export async function compressImageFile(

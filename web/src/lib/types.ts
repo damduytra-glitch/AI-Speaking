@@ -451,6 +451,7 @@ export interface AssignmentRecord {
     name: string;
     code: string;
     course_type?: ExamType;
+    status?: ClassStatus;
   } | null;
   lesson?: {
     id: string;
@@ -462,6 +463,7 @@ export interface AssignmentRecord {
   best_score?: number | null;
   latest_session?: PracticeSession | null;
   has_late_submission?: boolean;
+  has_draft?: boolean;
 }
 
 export interface ClassroomAnalysisRecord {

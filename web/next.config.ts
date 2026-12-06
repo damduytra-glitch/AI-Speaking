@@ -10,16 +10,11 @@ function readRootPublicEnvFallback(): Record<string, string> {
   ];
   const parsed: Record<string, string> = {};
   const publicKeys = new Set([
-    'SUPABASE_URL',
-    'SUPABASE_ANON_KEY',
-    'SUPABASE_KEY',
-    'NEXT_PUBLIC_SUPABASE_URL',
-    'NEXT_PUBLIC_SUPABASE_ANON_KEY',
     'DEFAULT_LLM_ENDPOINT',
     'DEFAULT_LLM_MODEL',
     'NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT',
     'NEXT_PUBLIC_DEFAULT_LLM_MODEL',
-    'SPEAKAI_API_URL',
+    'SPEAKAI_PUBLIC_API_URL',
     'NEXT_PUBLIC_SPEAKAI_API_URL',
   ]);
 
@@ -48,28 +43,11 @@ function readRootPublicEnvFallback(): Record<string, string> {
 const fallback = readRootPublicEnvFallback();
 
 const nextConfig: NextConfig = {
+  output: 'standalone',
   images: {
     unoptimized: true,
   },
   env: {
-    NEXT_PUBLIC_SUPABASE_URL: (
-      process.env.NEXT_PUBLIC_SUPABASE_URL ||
-      process.env.SUPABASE_URL ||
-      fallback.NEXT_PUBLIC_SUPABASE_URL ||
-      fallback.SUPABASE_URL ||
-      ''
-    )
-      .trim()
-      .replace(/\/+$/, ''),
-    NEXT_PUBLIC_SUPABASE_ANON_KEY: (
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.SUPABASE_KEY ||
-      fallback.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      fallback.SUPABASE_ANON_KEY ||
-      fallback.SUPABASE_KEY ||
-      ''
-    ).trim(),
     NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT: (
       process.env.NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT ||
       process.env.DEFAULT_LLM_ENDPOINT ||
@@ -86,10 +64,10 @@ const nextConfig: NextConfig = {
     ).trim(),
     NEXT_PUBLIC_SPEAKAI_API_URL: (
       process.env.NEXT_PUBLIC_SPEAKAI_API_URL ||
-      process.env.SPEAKAI_API_URL ||
+      process.env.SPEAKAI_PUBLIC_API_URL ||
       fallback.NEXT_PUBLIC_SPEAKAI_API_URL ||
-      fallback.SPEAKAI_API_URL ||
-      ''
+      fallback.SPEAKAI_PUBLIC_API_URL ||
+      '/gpu'
     )
       .trim()
       .replace(/\/+$/, ''),

@@ -33,6 +33,7 @@ import { useToast } from '@/components/ToastProvider';
 import type {
   ClassMemberRecord,
   ClassMemberRole,
+  ClassMemberStatus,
   ClassRecord,
   ClassStatus,
   ExamType,
@@ -164,12 +165,15 @@ export function AdminClassesView({ currentUser }: AdminClassesViewProps) {
       if (editingClass) {
         await updateClass(editingClass.id, payload);
         showToast('Đã cập nhật thông tin lớp học.', 'success');
+        setFormOpen(false);
+        await loadClasses();
       } else {
-        await createClass({ ...payload, created_by: currentUser.id });
-        showToast('Đã tạo lớp học mới!', 'success');
+        const created = await createClass({ ...payload, created_by: currentUser.id });
+        showToast('Đã tạo lớp học mới! Vui lòng xếp giáo viên & học viên cho lớp.', 'success');
+        setFormOpen(false);
+        await loadClasses();
+        void openRosterModal(created);
       }
-      setFormOpen(false);
-      await loadClasses();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi lưu lớp học', 'danger');
     } finally {
@@ -258,6 +262,16 @@ export function AdminClassesView({ currentUser }: AdminClassesViewProps) {
       await refreshRoster();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi cập nhật vai trò', 'danger');
+    }
+  };
+
+  const handleChangeMemberStatus = async (memberId: string, nextStatus: ClassMemberStatus) => {
+    try {
+      await updateClassMember(memberId, { status: nextStatus });
+      showToast('Đã cập nhật trạng thái học viên trong lớp.', 'success');
+      await refreshRoster();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Lỗi cập nhật trạng thái học viên', 'danger');
     }
   };
 
@@ -752,14 +766,28 @@ export function AdminClassesView({ currentUser }: AdminClassesViewProps) {
                               {m.profile?.email}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveMember(m.id)}
-                            aria-label={`Gỡ ${m.profile?.full_name} khỏi lớp`}
-                            className="rounded-md border border-rose-200 bg-rose-50 p-1 text-rose-600 hover:bg-rose-100 shrink-0"
-                          >
-                            <Trash2 className="size-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              value={m.status}
+                              onChange={(e) =>
+                                handleChangeMemberStatus(m.id, e.target.value as ClassMemberStatus)
+                              }
+                              aria-label={`Trạng thái của ${m.profile?.full_name}`}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                            >
+                              <option value="active">Đang học</option>
+                              <option value="completed">Hoàn thành</option>
+                              <option value="dropped">Ngừng học</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveMember(m.id)}
+                              aria-label={`Gỡ ${m.profile?.full_name} khỏi lớp`}
+                              className="rounded-md border border-rose-200 bg-rose-50 p-1 text-rose-600 hover:bg-rose-100 shrink-0"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          </div>
                         </div>
                       ))
                   )}

@@ -21,11 +21,10 @@ import {
   fetchMyManagedClasses,
 } from '@/lib/classes';
 import {
-  createAssessment,
+  createAndSaveAssessment,
   deleteAssessment,
   fetchSavedAssessmentsPage,
-  saveAssessment,
-  uploadAudioUrlToSupabase,
+  uploadAudioUrlToMedia,
   uploadConversationAudio,
 } from '@/lib/teacher';
 import {
@@ -88,11 +87,43 @@ export function TeacherAssessView({
   const [classLessons, setClassLessons] = useState<LessonRecord[]>([]);
   const [selectedLessonId, setSelectedLessonId] = useState(initialLessonId);
   const [classStudentIds, setClassStudentIds] = useState<Set<string> | null>(null);
+  const [studentActiveClassMap, setStudentActiveClassMap] = useState<Record<string, string[]>>({});
 
   useEffect(() => {
+    let cancelled = false;
     fetchMyManagedClasses(currentUser.id, currentUser.role === 'admin' ? 'admin' : 'teacher')
-      .then((list) => setMyClasses(list))
-      .catch(() => setMyClasses([]));
+      .then(async (list) => {
+        if (cancelled) return;
+        setMyClasses(list);
+        const activeClasses = list.filter((c) => c.status === 'active');
+        if (activeClasses.length === 0) {
+          setStudentActiveClassMap({});
+          return;
+        }
+        const memberLists = await Promise.all(
+          activeClasses.map((c) => fetchClassMembers(c.id).catch(() => [])),
+        );
+        if (cancelled) return;
+        const map: Record<string, string[]> = {};
+        activeClasses.forEach((cls, idx) => {
+          for (const m of memberLists[idx] || []) {
+            if (m.member_role === 'student' && m.status === 'active') {
+              if (!map[m.user_id]) map[m.user_id] = [];
+              if (!map[m.user_id].includes(cls.id)) map[m.user_id].push(cls.id);
+            }
+          }
+        });
+        setStudentActiveClassMap(map);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMyClasses([]);
+          setStudentActiveClassMap({});
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [currentUser.id, currentUser.role]);
 
   useEffect(() => {
@@ -138,7 +169,7 @@ export function TeacherAssessView({
 
   const [processing, setProcessing] = useState(false);
   const [stepLabel, setStepLabel] = useState('');
-  const [draftId, setDraftId] = useState<string | null>(null);
+  const pendingAudioFileRef = useRef<File | null>(null);
   const [analysisResult, setAnalysisResult] = useState<AssessmentResultJson | null>(null);
   const [aiEval, setAiEval] = useState<AiEvalResult | null>(null);
   const [speakerView, setSpeakerView] = useState<'student' | 'teacher'>('student');
@@ -195,14 +226,12 @@ export function TeacherAssessView({
     loadHistory();
   }, [loadHistory]);
 
-  const cleanupDraft = useCallback(async (id: string | null) => {
-    if (!id) return;
-    try {
-      await deleteAssessment(id);
-    } catch {
-      // ignore cleanup error
-    }
-  }, []);
+  const handleDiscardResult = () => {
+    pendingAudioFileRef.current = null;
+    setAnalysisResult(null);
+    setAiEval(null);
+    setCustomTitle('');
+  };
 
   const handleSelectFile = (file?: File | null) => {
     if (!file) return;
@@ -216,14 +245,6 @@ export function TeacherAssessView({
     setAudioFile(null);
     setAudioObjectUrl(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
-  };
-
-  const handleDiscardResult = async () => {
-    await cleanupDraft(draftId);
-    setDraftId(null);
-    setAnalysisResult(null);
-    setAiEval(null);
-    setCustomTitle('');
   };
 
   const teacherEmb = useMemo(() => parseVoiceEmbeddings(currentUser), [currentUser]);
@@ -251,11 +272,7 @@ export function TeacherAssessView({
       return;
     }
 
-    if (draftId) {
-      await cleanupDraft(draftId);
-      setDraftId(null);
-    }
-
+    pendingAudioFileRef.current = null;
     setProcessing(true);
     setAnalysisResult(null);
     setAiEval(null);
@@ -263,9 +280,6 @@ export function TeacherAssessView({
     setStepLabel('Đang tải bản ghi hội thoại lên để phân tích...');
 
     try {
-      // Upload full conversation audio to Supabase in parallel while GPU processes it
-      const uploadAudioPromise = uploadConversationAudio(currentUser.id, audioFile).catch(() => '');
-
       const formData = new FormData();
       formData.append('audio', audioFile);
       formData.append('teacher_embeddings_json', JSON.stringify(teacherEmb));
@@ -319,13 +333,6 @@ export function TeacherAssessView({
         }
       }
 
-      const uploadedUrl = await uploadAudioPromise;
-      const draft = await createAssessment(currentUser.id, selectedStudent.id, uploadedUrl, {
-        classId: selectedClassId || null,
-        lessonId: selectedLessonId || null,
-      });
-      setDraftId(draft.id);
-
       setStepLabel('Đang tổng hợp điểm số và nhận xét chi tiết cho Học viên...');
       const turns: DialogueTurn[] = gpuResult.dialogue?.turns || gpuResult.turns || [];
       const baseScores: Partial<PronunciationScores> = gpuResult.student?.scores || {
@@ -341,10 +348,11 @@ export function TeacherAssessView({
         gpuUrlFallback: gpuUrl,
       });
 
+      pendingAudioFileRef.current = audioFile;
       setAnalysisResult(gpuResult);
       setAiEval(evalRes);
       setCustomTitle(`Hội thoại 1-1 · ${selectedStudent.full_name}`);
-      showToast('Phân tích hội thoại & chấm điểm hoàn tất!', 'success');
+      showToast('Phân tích hội thoại & chấm điểm hoàn tất! Nhấn "Lưu vào Lịch sử" nếu muốn lưu.', 'success');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Lỗi chấm hội thoại', 'danger');
     } finally {
@@ -353,17 +361,27 @@ export function TeacherAssessView({
   };
 
   const handleSaveAssessment = async () => {
-    if (!draftId || !analysisResult || !aiEval) return;
+    if (!analysisResult || !aiEval || !selectedStudent) return;
     setSavingResult(true);
 
     try {
+      const sourceFile = pendingAudioFileRef.current || audioFile;
+      const uploadedUrl = sourceFile
+        ? await uploadConversationAudio(currentUser.id, sourceFile).catch(() => '')
+        : '';
+
       const cleanApi = gpuUrl.trim().replace(/\/+$/, '');
       const resolveAudio = async (rawUrl: string | null | undefined, suffix: string) => {
         if (!rawUrl) return rawUrl || undefined;
+        if (rawUrl.startsWith('/api/media/') || rawUrl.includes('/api/media/')) return rawUrl;
         const fullUrl = rawUrl.startsWith('/audio/') && cleanApi ? `${cleanApi}${rawUrl}` : rawUrl;
-        if (fullUrl.includes('trycloudflare.com') || fullUrl.startsWith('http://') || fullUrl.startsWith('https://')) {
-          if (fullUrl.includes('supabase.co')) return fullUrl;
-          return uploadAudioUrlToSupabase(currentUser.id, fullUrl, suffix);
+        if (
+          fullUrl.startsWith('/gpu/audio/') ||
+          fullUrl.startsWith('/audio/') ||
+          fullUrl.startsWith('http://') ||
+          fullUrl.startsWith('https://')
+        ) {
+          return uploadAudioUrlToMedia(currentUser.id, fullUrl, suffix);
         }
         return fullUrl;
       };
@@ -400,7 +418,12 @@ export function TeacherAssessView({
         prosodic: 0,
       };
 
-      await saveAssessment(draftId, {
+      await createAndSaveAssessment({
+        teacherId: currentUser.id,
+        studentId: selectedStudent.id,
+        audioUrl: uploadedUrl,
+        classId: selectedClassId || null,
+        lessonId: selectedLessonId || null,
         title: customTitle.trim() || `Hội thoại với ${selectedStudent?.full_name || 'Học viên'}`,
         score_total: Number(sScores.total ?? aiEval.score_total ?? 0),
         score_accuracy: Number(sScores.p ?? sScores.accuracy ?? sScores.total ?? 0),
@@ -413,7 +436,7 @@ export function TeacherAssessView({
         result_json: clonedResult,
       });
 
-      setDraftId(null);
+      pendingAudioFileRef.current = null;
       setAnalysisResult(null);
       setAiEval(null);
       handleClearAudio();
@@ -650,7 +673,17 @@ export function TeacherAssessView({
                 </label>
                 <select
                   value={selectedStudentId}
-                  onChange={(e) => setSelectedStudentId(e.target.value)}
+                  onChange={(e) => {
+                    const nextStudentId = e.target.value;
+                    setSelectedStudentId(nextStudentId);
+                    if (!selectedClassId && nextStudentId) {
+                      const matchedClasses = studentActiveClassMap[nextStudentId] || [];
+                      if (matchedClasses.length === 1) {
+                        setSelectedClassId(matchedClasses[0]);
+                        setSelectedLessonId('');
+                      }
+                    }
+                  }}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
                 >
                   <option value="">
@@ -819,7 +852,7 @@ export function TeacherAssessView({
                     onClick={handleDiscardResult}
                     className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50"
                   >
-                    Hủy bản nháp
+                    Hủy kết quả
                   </button>
                 </div>
               </div>

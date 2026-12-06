@@ -3,9 +3,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { AlertTriangle, Loader2 } from 'lucide-react';
-import { APP_CONFIG, isSupabaseConfigured, supabase } from '@/lib/supabase';
-import { getProfile, getPublicRuntimeConfig, signOut } from '@/lib/auth';
-import { setRuntimeGpuUrl } from '@/lib/aiEval';
+import { getProfile, getPublicRuntimeConfig, getSession, signOut } from '@/lib/auth';
+import { resolveEffectiveGpuUrl, setRuntimeGpuUrl } from '@/lib/aiEval';
 import { DashboardSidebar, getNavItemsForRole } from '@/components/DashboardSidebar';
 import { InactiveAccountGate } from '@/components/InactiveAccountGate';
 import { ProfileView } from '@/components/ProfileView';
@@ -22,22 +21,14 @@ export default function DashboardPage() {
   const [bootstrapping, setBootstrapping] = useState(true);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
-  const [gpuUrl, setGpuUrl] = useState<string>(APP_CONFIG.SPEAKAI_API_URL || '');
+  const [gpuUrl, setGpuUrl] = useState<string>(resolveEffectiveGpuUrl());
   const [activeTab, setActiveTab] = useState<string>('overview');
   const [pendingTeacherCount, setPendingTeacherCount] = useState<number>(0);
   const [practiceGuardActive, setPracticeGuardActive] = useState<boolean>(false);
 
   const loadBootstrap = useCallback(async () => {
-    if (!isSupabaseConfigured || !supabase) {
-      setBootstrapError('Hệ thống đang bảo trì kết nối dữ liệu. Vui lòng thử lại sau.');
-      setBootstrapping(false);
-      return;
-    }
-
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
+      const session = await getSession();
 
       if (!session?.user) {
         router.replace('/');
@@ -50,11 +41,9 @@ export default function DashboardPage() {
       ]);
 
       setProfile(prof);
-      const resolvedUrl = (runtime?.api_url || APP_CONFIG.SPEAKAI_API_URL || '')
-        .trim()
-        .replace(/\/+$/, '');
+      const resolvedUrl = resolveEffectiveGpuUrl(runtime?.api_url);
       setGpuUrl(resolvedUrl);
-      if (resolvedUrl) setRuntimeGpuUrl(resolvedUrl);
+      setRuntimeGpuUrl(resolvedUrl);
     } catch (err) {
       setBootstrapError(
         err instanceof Error ? err.message : 'Không thể tải hồ sơ tài khoản.',

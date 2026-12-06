@@ -34,6 +34,7 @@ export function TeacherReviewInboxView({
   const { showToast } = useToast();
 
   const [classes, setClasses] = useState<ClassRecord[]>([]);
+  const [scope, setScope] = useState<'assignments' | 'self_practice'>('assignments');
   const [classFilter, setClassFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<'completed' | 'reviewed' | 'all'>('completed');
   const [search, setSearch] = useState('');
@@ -66,7 +67,8 @@ export function TeacherReviewInboxView({
       const res = await fetchTeacherReviewInbox({
         teacherId: currentUser.id,
         role: currentUser.role === 'admin' ? 'admin' : 'teacher',
-        classId: classFilter,
+        scope,
+        classId: scope === 'assignments' ? classFilter : '',
         status: statusFilter,
         search: debouncedSearch,
         page,
@@ -79,7 +81,7 @@ export function TeacherReviewInboxView({
     } finally {
       setLoading(false);
     }
-  }, [classFilter, currentUser.id, currentUser.role, debouncedSearch, page, showToast, statusFilter]);
+  }, [classFilter, currentUser.id, currentUser.role, debouncedSearch, page, scope, showToast, statusFilter]);
 
   useEffect(() => {
     loadInbox();
@@ -113,44 +115,87 @@ export function TeacherReviewInboxView({
       />
 
       {/* Filters */}
-      <div className="section-card grid gap-3 sm:grid-cols-4">
-        <div className="relative sm:col-span-2">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Tìm theo tên học viên, bài tập hoặc bộ đề..."
-            className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-600 focus:outline-none"
-          />
+      <div className="section-card space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setScope('assignments');
+                setPage(1);
+              }}
+              className={`rounded-md px-3 py-1.5 font-semibold transition-colors duration-150 ${
+                scope === 'assignments'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Bài tập được giao theo lớp
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setScope('self_practice');
+                setClassFilter('');
+                setPage(1);
+              }}
+              className={`rounded-md px-3 py-1.5 font-semibold transition-colors duration-150 ${
+                scope === 'self_practice'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Tự luyện của HV lớp mình
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            {scope === 'assignments'
+              ? 'Chỉ hiển thị bài nộp của bài tập bạn giao trong lớp phụ trách.'
+              : 'Bài học viên thuộc lớp bạn tự luyện thêm ở Kho chung (không tính vào badge chờ duyệt).'}
+          </span>
         </div>
-        <select
-          value={classFilter}
-          onChange={(e) => {
-            setClassFilter(e.target.value);
-            setPage(1);
-          }}
-          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-        >
-          <option value="">Tất cả lớp phụ trách</option>
-          {classes.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name} ({c.code})
-            </option>
-          ))}
-        </select>
-        <select
-          value={statusFilter}
-          onChange={(e) => {
-            setStatusFilter(e.target.value as 'completed' | 'reviewed' | 'all');
-            setPage(1);
-          }}
-          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-        >
-          <option value="completed">Chờ duyệt</option>
-          <option value="reviewed">Đã duyệt</option>
-          <option value="all">Tất cả bài đã nộp</option>
-        </select>
+
+        <div className="grid gap-3 sm:grid-cols-4">
+          <div className={`relative ${scope === 'assignments' ? 'sm:col-span-2' : 'sm:col-span-3'}`}>
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Tìm theo tên học viên, bài tập hoặc bộ đề..."
+              className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+          {scope === 'assignments' && (
+            <select
+              value={classFilter}
+              onChange={(e) => {
+                setClassFilter(e.target.value);
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            >
+              <option value="">Tất cả lớp phụ trách</option>
+              {classes.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.code})
+                </option>
+              ))}
+            </select>
+          )}
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value as 'completed' | 'reviewed' | 'all');
+              setPage(1);
+            }}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+          >
+            <option value="completed">Chờ duyệt</option>
+            <option value="reviewed">Đã duyệt</option>
+            <option value="all">Tất cả bài đã nộp</option>
+          </select>
+        </div>
       </div>
 
       {/* Queue List */}
