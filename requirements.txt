@@ -14,7 +14,9 @@ numpy>=1.24.0
 scipy>=1.10.0
 soundfile>=0.12.1
 
-# --- ASR (Whisper), WavLM & NLP ---
+# --- ASR (Faster-Whisper CTranslate2), WavLM & NLP ---
+faster-whisper>=1.1.0
+ctranslate2>=4.5.0
 transformers>=4.45.0
 peft>=0.7.0
 accelerate>=0.26.0

@@ -325,34 +325,27 @@ def call_single_llm_assessment(
     )
 
     prompt_user = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    from infer.asr_error_correction import post_llm_chat_completion
 
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            resp = requests.post(
+            raw_content, status_code, err_text = post_llm_chat_completion(
                 endpoint,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {api_key}",
-                    "x-api-key": api_key,
-                },
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": prompt_user},
-                    ],
-                    "temperature": 0.0,
-                    "max_tokens": 2048,
-                    "enable_thinking": False,
-                },
-                timeout=timeout,
+                api_key,
+                model,
+                [
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": prompt_user},
+                ],
+                temperature=0.0,
+                max_tokens=4096,
+                timeout=max(30.0, float(timeout)),
+                stream=True,
             )
-            if not resp.ok:
-                print(f"[LLM Evaluator] HTTP {resp.status_code}: {resp.text[:150]}")
+            if raw_content is None:
+                print(f"[LLM Evaluator] HTTP {status_code}: {(err_text or '')[:150]}")
                 return {}
 
-            data = resp.json()
-            raw_content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
             cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", raw_content.strip())
             cleaned = re.sub(r"\n?```$", "", cleaned).strip()
             match = re.search(r"\[\s*\{.*\}\s*\]", cleaned, flags=re.DOTALL)
@@ -386,6 +379,9 @@ def call_single_llm_assessment(
             if out:
                 return out
             print(f"[LLM Evaluator] Attempt {attempt + 1} empty parse ({model}), retrying...")
+        except requests.exceptions.Timeout as exc:
+            print(f"[LLM Evaluator] Attempt {attempt + 1} timeout ({model}): {exc}")
+            break
         except Exception as exc:
             print(f"[LLM Evaluator] Attempt {attempt + 1} note ({model}): {exc}")
     return {}

@@ -379,12 +379,8 @@ def _resolve_classroom_analyzer():
     transcriber = transcribe_mod._transcriber
     if transcriber is None or not isinstance(transcriber, transcribe_mod.WhisperTranscriber):
         base_asr = dict(getattr(pipe, "_asr_cfg", None) or {})
-        base_asr["engine"] = "whisper"
-        base_asr["model_name"] = (
-            base_asr.get("model_name")
-            if base_asr.get("model_name") and "whisper" in str(base_asr.get("model_name")).lower()
-            else "openai/whisper-large-v3-turbo"
-        )
+        base_asr["engine"] = "faster-whisper"
+        base_asr["model_name"] = base_asr.get("model_name") or "large-v3-turbo"
         base_asr["language"] = "auto"
         base_asr["allowed_languages"] = ["en", "vi"]
         transcriber = transcribe_mod.WhisperTranscriber(
@@ -392,6 +388,7 @@ def _resolve_classroom_analyzer():
             language="auto",
             device=base_asr.get("device"),
             torch_dtype=base_asr.get("torch_dtype", "float16"),
+            compute_type=base_asr.get("compute_type", "auto"),
             asr_config=base_asr,
             allowed_languages=["en", "vi"],
         )
@@ -1015,10 +1012,10 @@ async def ai_eval_proxy_api(request: Request, user: dict = Depends(require_activ
                 "model": model,
                 "messages": safe_messages,
                 "temperature": temp_val,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "enable_thinking": False,
             },
-            timeout=45,
+            timeout=60,
         )
         if not upstream_resp.ok:
             return JSONResponse(

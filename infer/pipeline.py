@@ -28,40 +28,62 @@ from infer.asr_error_correction import AsrErrorCorrector
 from models.pronunciation_scorer import PronunciationScorer
 from paths import SPEAKER_DIARIZE_DIR, PRONUNCIATION_CONFIG, ROOT
 
-TOPIC_LEXICON = [
-    (["fruit"], "Favorite fruit: apple, banana, orange, watermelon, strawberry, mango, coconut, grape, durian, peach, pear."),
-    (["food", "eat"], "Favorite food: pizza, sushi, chicken, hamburger, pasta, noodles, rice, soup, salad, bread, steak."),
-    (["drink"], "Favorite drink: orange juice, apple juice, water, milk, soda, tea, cola, lemonade, smoothie."),
-    (["color"], "Favorite color: red, blue, green, yellow, pink, purple, black, white, orange, brown, grey, turquoise."),
-    (["weather"], "Weather: sunny, rainy, windy, snowy, cloudy, stormy, hot, cold, warm, foggy."),
-    (["animal"], "Favorite animal: dog, cat, rabbit, lion, tiger, elephant, whale, dolphin, mantis, monkey, bird, bear."),
-    (["who are they", "family", "people in your family", "people in your house"], "Family members: mother, father, mom, dad, brother, sister, grandma, grandpa, aunt, uncle, me."),
-    (["how many people"], "Number of people: one, two, three, four, five, six, seven, eight, nine, ten people."),
-    (["old"], "Age: five, six, seven, eight, nine, ten, eleven, twelve years old."),
-    (["what's your name", "what is your name"], "Introduction: My name is... Common names: Khoa, Vinh, Duc, Du, Truc Anh, Sophia, Nam, Minh, Linh."),
-    (["spell"], "Spelling letters: A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z."),
-    (["why"], "Reasons: because it is cute, clever, strong, big, small, fast, beautiful, dangerous, delicious, sweet, bigger than."),
-]
+_BACKCHANNEL_TOKENS = frozenset({
+    "ok", "okay", "cool", "great", "good", "very good", "nice", "yes", "yeah",
+    "right", "all right", "alright", "uh huh", "mm", "mmm", "hmm",
+    "thank you", "thanks", "wow", "oh", "awesome",
+})
+
+
+def _is_pure_backchannel(text: str) -> bool:
+    """True when an intervening teacher utterance is only brief encouragement, not a question or topic hint."""
+    cleaned = re.sub(r"[^\w\s']", " ", (text or "").lower()).strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return True
+    if "?" in (text or ""):
+        return False
+    return cleaned in _BACKCHANNEL_TOKENS
 
 
 def build_context_prompt_for_turn(teacher_text: Optional[str]) -> Optional[str]:
-    """Build natural conversational context prompt with ESL categorical topic priming."""
+    """Provide strictly unbiased structural Whisper prompt only for letter-by-letter spelling turns."""
     if not teacher_text:
         return None
-    t_clean = teacher_text.lower().strip()
+    if re.search(r"\bspell(?:ing)?\b", teacher_text.lower()):
+        return "A-B-C-D-E-F-G-H-I-J-K-L-M-N-O-P-Q-R-S-T-U-V-W-X-Y-Z."
+    return None
 
-    lex_hint = ""
-    for keys, hint in TOPIC_LEXICON:
-        if any(k in t_clean for k in keys):
-            lex_hint = hint
-            break
 
-    if "spell" in t_clean:
-        return lex_hint or "Spelling English letters A to Z."
-
-    if lex_hint:
-        return f"The teacher asks: {teacher_text.strip()}. {lex_hint} The student answers."
-    return f"The teacher asks: {teacher_text.strip()}. The student answers."
+def _attach_teacher_prompts(
+    candidates: List[Dict[str, Any]],
+    teacher_sentences: Optional[List[Dict[str, Any]]],
+) -> None:
+    """Attach full preceding teacher prompt (joining consecutive question fragments) to each student turn."""
+    if not teacher_sentences or not candidates:
+        return
+    prev_student_end = 0.0
+    for cand in candidates:
+        s_start = float(cand.get("start_sec", 0.0))
+        s_end = float(cand.get("end_sec", s_start))
+        prec_all = [
+            t for t in teacher_sentences
+            if float(t.get("start_sec", 0.0)) < s_start and float(t.get("end_sec", 0.0)) <= s_start + 1.5
+        ]
+        if prec_all:
+            since_prev = [
+                t for t in prec_all
+                if float(t.get("start_sec", 0.0)) >= prev_student_end - 0.15
+            ]
+            chosen = since_prev if since_prev else prec_all[-1:]
+            prompt_text = " ".join(
+                (t.get("transcript") or "").strip()
+                for t in chosen
+                if (t.get("transcript") or "").strip()
+            )
+            if prompt_text:
+                cand["teacher_prompt"] = prompt_text
+        prev_student_end = max(prev_student_end, s_end)
 
 SCORE_KEYS = (
     "accuracy", "fluency", "prosodic", "total",
@@ -416,9 +438,13 @@ class SpeakingPipeline:
             min_similarity_threshold=min_sim_thresh,
         )
 
-        # Load Whisper Transcriber
+        # Load Faster-Whisper Transcriber (initialize CUDA context first so to("cpu")/to("cuda") uses fast CT2 cache)
+        asr_cfg["device"] = self.asr_device
         self._asr_cfg = asr_cfg
-        self._transcriber = get_transcriber(device=init_asr_device, asr_config=self._asr_cfg)
+        self._transcriber = get_transcriber(device=self.asr_device, asr_config=self._asr_cfg)
+        if self._low_vram:
+            self._transcriber.to("cpu")
+            self._asr_cfg["device"] = "cpu"
 
         self.enable_feedback = enable_feedback
         self.feedback_mode = "local"
@@ -491,7 +517,7 @@ class SpeakingPipeline:
             if stage == "score":
                 _park_cpu(tr, diar_emb)
                 free_mb = self._free_vram_mb()
-                need_both_mb = 2850.0 if self.l2_mdd is not None else 1500.0
+                need_both_mb = 1650.0 if self.l2_mdd is not None else 900.0
                 if free_mb >= need_both_mb:
                     try:
                         self.pronunciation.to(target_gpu)
@@ -746,7 +772,7 @@ class SpeakingPipeline:
         if self.l2_mdd is not None:
             try:
                 if self._low_vram and str(self.l2_mdd.device) == "cpu":
-                    if self._cuda_target and self._free_vram_mb() >= 1650.0:
+                    if self._cuda_target and self._free_vram_mb() >= 950.0:
                         self.l2_mdd.to(self._cuda_target)
                     else:
                         self.ensure_stage("l2_mdd")
@@ -956,7 +982,10 @@ class SpeakingPipeline:
                     for t in teacher_sentences:
                         t_s = float(t.get("start_sec", 0.0))
                         t_e = float(t.get("end_sec", 0.0))
-                        if min(end_t, t_e) - max(start_t, t_s) > max_cue:
+                        overlap = min(end_t, t_e) - max(start_t, t_s)
+                        if overlap > max_cue:
+                            if overlap <= 1.15 and _is_pure_backchannel(t.get("transcript", "")):
+                                continue
                             return True
                     return False
                 return _has_intervening_other_speaker_turn(
@@ -1057,39 +1086,77 @@ class SpeakingPipeline:
 
         t_merge = time.perf_counter() - t_merge_start
 
-        # ── Step 3: Attach Preceding Teacher Prompt Context ──
-        if teacher_sentences and candidates:
-            for cand in candidates:
-                s_start = cand.get("start_sec", 0.0)
-                prec = [
-                    t for t in teacher_sentences
-                    if t.get("start_sec", 0) < s_start and t.get("end_sec", 0) <= s_start + 1.5
-                ]
-                if prec:
-                    cand["teacher_prompt"] = prec[-1].get("transcript", "")
-
-        # ── Step 4: ASR Error Correction BEFORE Acoustic Scoring (Single Pass!) ──
+        # ── Step 3: Unified Full-Dialogue ASR Error Correction (Teacher + Student timeline) ──
         t_asr_corr_start = time.perf_counter()
         if is_student and candidates and self.config.get("asr_correction", {}).get("enabled", True):
             try:
                 corrector = AsrErrorCorrector(enable_llm=True)
-                asr_inputs = [
-                    {
-                        "turn_id": idx,
-                        "raw_transcript": cand.get("transcript", ""),
-                        "transcript": cand.get("transcript", ""),
-                        "teacher_prompt": cand.get("teacher_prompt"),
-                    }
-                    for idx, cand in enumerate(candidates, start=1)
-                ]
-                corrected = corrector.correct_turns(asr_inputs)
-                for cand, corr in zip(candidates, corrected):
-                    new_tr = corr.get("transcript", "").strip()
-                    if new_tr:
-                        cand["transcript"] = new_tr
+                if teacher_sentences:
+                    timeline_entries: List[Dict[str, Any]] = []
+                    for idx_t, t_sent in enumerate(teacher_sentences):
+                        t_txt = (t_sent.get("transcript") or "").strip()
+                        if t_txt:
+                            timeline_entries.append({
+                                "kind": "teacher",
+                                "orig_idx": idx_t,
+                                "start_sec": float(t_sent.get("start_sec", 0.0)),
+                                "role": "teacher",
+                                "raw_transcript": t_txt,
+                                "transcript": t_txt,
+                            })
+                    for idx_s, cand in enumerate(candidates):
+                        s_txt = (cand.get("transcript") or "").strip()
+                        if s_txt:
+                            timeline_entries.append({
+                                "kind": "student",
+                                "orig_idx": idx_s,
+                                "start_sec": float(cand.get("start_sec", 0.0)),
+                                "role": "student",
+                                "raw_transcript": s_txt,
+                                "transcript": s_txt,
+                            })
+                    timeline_entries.sort(
+                        key=lambda x: (x["start_sec"], 0 if x["kind"] == "teacher" else 1)
+                    )
+                    for pos, entry in enumerate(timeline_entries, start=1):
+                        entry["turn_id"] = pos
+                    corrected_timeline = corrector.correct_turns(timeline_entries)
+                    for item in corrected_timeline:
+                        new_tr = (item.get("transcript") or "").strip()
+                        if not new_tr:
+                            continue
+                        if item.get("kind") == "teacher":
+                            t_sent = teacher_sentences[item["orig_idx"]]
+                            if new_tr != (t_sent.get("transcript") or "").strip():
+                                t_sent["transcript"] = new_tr
+                                t_sent["words_detail"] = [
+                                    {"word": w, "status": "neutral"}
+                                    for w in new_tr.split()
+                                    if w.strip()
+                                ]
+                        elif item.get("kind") == "student":
+                            candidates[item["orig_idx"]]["transcript"] = new_tr
+                else:
+                    asr_inputs = [
+                        {
+                            "turn_id": idx,
+                            "raw_transcript": cand.get("transcript", ""),
+                            "transcript": cand.get("transcript", ""),
+                        }
+                        for idx, cand in enumerate(candidates, start=1)
+                    ]
+                    corrected = corrector.correct_turns(asr_inputs)
+                    for cand, corr in zip(candidates, corrected):
+                        new_tr = (corr.get("transcript") or "").strip()
+                        if new_tr:
+                            cand["transcript"] = new_tr
             except Exception as asr_corr_err:
                 print(f"[{role}] AsrErrorCorrector notice: {asr_corr_err}")
         t_asr_corr = time.perf_counter() - t_asr_corr_start
+
+        # ── Step 4: Attach Cleaned Preceding Teacher Prompt Context ──
+        if is_student:
+            _attach_teacher_prompts(candidates, teacher_sentences)
 
         # ── Step 5 + 6 (Parallelized): Run DeepSeek v4.1 Flash LLM batch concurrently with GPU WavLM+L2-MDD ──
         elig_cfg = self.config.get("eligibility") or {}
@@ -1112,8 +1179,9 @@ class SpeakingPipeline:
             if eligible_for_llm:
                 try:
                     from infer.hybrid_nlp_scorer import call_single_llm_assessment
+                    nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
                     llm_pool = ThreadPoolExecutor(max_workers=1)
-                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm)
+                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
                 except Exception as llm_spawn_err:
                     print(f"[{role}] Parallel LLM spawn notice: {llm_spawn_err}", flush=True)
 
@@ -1302,6 +1370,11 @@ class SpeakingPipeline:
             print(
                 f"[Perf][Conversation] Diarize={t_diar:.2f}s | Teacher={t_teach:.2f}s | Student={t_stud:.2f}s | Total={t_conv_total:.2f}s",
                 flush=True,
+            )
+            teacher["transcript"] = "\n".join(
+                (s.get("transcript") or "").strip()
+                for s in teacher.get("sentences", [])
+                if (s.get("transcript") or "").strip()
             )
             dialogue = _build_dialogue(teacher.get("sentences", []), student.get("sentences", []))
 
@@ -1627,8 +1700,9 @@ class SpeakingPipeline:
             if eligible_for_llm:
                 try:
                     from infer.hybrid_nlp_scorer import call_single_llm_assessment
+                    nlp_timeout = int((self.config.get("nlp_scoring") or {}).get("llm_timeout_sec", 60))
                     llm_pool = ThreadPoolExecutor(max_workers=1)
-                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm)
+                    llm_future = llm_pool.submit(call_single_llm_assessment, eligible_for_llm, timeout=nlp_timeout)
                 except Exception as llm_spawn_err:
                     print(f"[{role}] Practice parallel LLM spawn notice: {llm_spawn_err}", flush=True)
 
