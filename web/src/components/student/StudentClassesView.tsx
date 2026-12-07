@@ -287,6 +287,11 @@ export function StudentClassesView({
                               Nộp trễ
                             </span>
                           )}
+                          {a.has_draft && (
+                            <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                              Đang làm dở
+                            </span>
+                          )}
                         </div>
 
                         {a.instructions && (
@@ -334,9 +339,11 @@ export function StudentClassesView({
                           <Play className="size-3.5" />
                           {exhausted
                             ? 'Đã hết lượt'
-                            : used > 0
-                              ? 'Làm lại cải thiện'
-                              : 'Làm bài ngay'}
+                            : a.has_draft
+                              ? 'Tiếp tục bài dở'
+                              : used > 0
+                                ? 'Làm lại cải thiện'
+                                : 'Làm bài ngay'}
                         </button>
                       </div>
                     </div>

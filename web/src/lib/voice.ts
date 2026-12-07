@@ -1,5 +1,5 @@
-import { getAuthHeaders } from './auth';
-import { getSupabaseClient } from './supabase';
+import { apiFetch } from './apiClient';
+import { getAuthHeaders, updateProfile } from './auth';
 
 export const ENROLLMENT_SENTENCES = [
   'Hello, how are you today?',
@@ -10,19 +10,20 @@ export const ENROLLMENT_SENTENCES = [
 ];
 
 export async function uploadVoiceSample(
-  userId: string,
+  _userId: string,
   audioBlob: Blob,
   filename = 'voice_sample.webm',
 ): Promise<string> {
-  const client = getSupabaseClient();
-  const path = `voice_samples/${userId}/${filename}`;
-  const { error: uploadError } = await client.storage
-    .from('speakai-audio')
-    .upload(path, audioBlob, { upsert: true, contentType: audioBlob.type || 'audio/webm' });
-  if (uploadError) throw uploadError;
+  const form = new FormData();
+  form.append('folder', 'voice_samples');
+  form.append('filename', filename);
+  form.append('file', audioBlob, filename);
 
-  const { data: urlData } = client.storage.from('speakai-audio').getPublicUrl(path);
-  return urlData.publicUrl;
+  const res = await apiFetch<{ url: string }>('/api/media/upload', {
+    method: 'POST',
+    body: form,
+  });
+  return res.url;
 }
 
 export async function saveVoiceEmbeddings(
@@ -30,7 +31,6 @@ export async function saveVoiceEmbeddings(
   voiceEmbeddings: number[],
   voiceUrl: string | null = null,
 ): Promise<void> {
-  const client = getSupabaseClient();
   const payload: Record<string, unknown> = {
     voice_embeddings: voiceEmbeddings,
     voice_enrolled: true,
@@ -38,8 +38,7 @@ export async function saveVoiceEmbeddings(
   if (voiceUrl) {
     payload.voice_sample_url = voiceUrl;
   }
-  const { error } = await client.from('profiles').update(payload).eq('id', userId);
-  if (error) throw error;
+  await updateProfile(userId, payload);
 }
 
 export function cosineSimilarity(vecA: number[], vecB: number[]): number {
@@ -90,6 +89,7 @@ export async function fetchEmbeddingFromBackend(audioBlob: Blob, gpuUrl: string)
 
   const response = await fetch(`${backendUrl}/extract_embedding`, {
     method: 'POST',
+    credentials: 'include',
     headers: authHeaders,
     body: formData,
   });
@@ -108,4 +108,3 @@ export async function fetchEmbeddingFromBackend(audioBlob: Blob, gpuUrl: string)
 
   return data.embedding;
 }
-

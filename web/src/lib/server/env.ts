@@ -38,29 +38,49 @@ function readRepoEnvFallback(): Record<string, string> {
 export function getServerEnv(customEnv?: Record<string, string | undefined>): Record<string, string | undefined> {
   if (customEnv) return customEnv;
   const fallback = readRepoEnvFallback();
+  const pick = (key: string, ...aliases: string[]): string | undefined => {
+    for (const k of [key, ...aliases]) {
+      const v = process.env[k];
+      if (v !== undefined && v.trim() !== '') return v.trim();
+    }
+    for (const k of [key, ...aliases]) {
+      const v = fallback[k];
+      if (v !== undefined && v.trim() !== '') return v.trim();
+    }
+    return undefined;
+  };
+
+  const pgUser = pick('POSTGRES_USER') || 'speakai';
+  const pgPass = pick('POSTGRES_PASSWORD') || 'speakai_pg_2026';
+  const pgHost = pick('POSTGRES_HOST') || '127.0.0.1';
+  const pgPort = pick('POSTGRES_PORT') || '5432';
+  const pgDb = pick('POSTGRES_DB') || 'speakai';
+
+  const databaseUrl =
+    pick('DATABASE_URL') ||
+    `postgresql://${encodeURIComponent(pgUser)}:${encodeURIComponent(pgPass)}@${pgHost}:${pgPort}/${pgDb}`;
+
   return {
     ...fallback,
     ...process.env,
-    SUPABASE_URL: process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || fallback.SUPABASE_URL,
-    SUPABASE_ANON_KEY:
-      process.env.SUPABASE_ANON_KEY ||
-      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-      process.env.SUPABASE_KEY ||
-      fallback.SUPABASE_ANON_KEY ||
-      fallback.SUPABASE_KEY,
-    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY || fallback.SUPABASE_SERVICE_ROLE_KEY,
-    LLM_API_KEY:
-      process.env.LLM_API_KEY ||
-      process.env.SPEAKAI_LLM_API_KEY ||
-      fallback.LLM_API_KEY,
+    DATABASE_URL: databaseUrl,
+    JWT_SECRET: pick('JWT_SECRET') || 'speakai_jwt_secret_key_2026_local',
+    ADMIN_EMAIL: pick('ADMIN_EMAIL') || 'admin@speakai.local',
+    ADMIN_PASSWORD: pick('ADMIN_PASSWORD') || 'Admin@123456',
+    ADMIN_NAME: pick('ADMIN_NAME') || 'Quản trị viên Hệ thống',
+    MEDIA_ROOT: pick('MEDIA_ROOT') || path.resolve(process.cwd(), '..', 'uploads', 'media'),
+    INTERNAL_SPEAKAI_API_URL:
+      (pick('INTERNAL_SPEAKAI_API_URL', 'SPEAKAI_API_URL') || 'http://127.0.0.1:8000').replace(/\/+$/, ''),
+    SPEAKAI_PUBLIC_API_URL:
+      (pick('NEXT_PUBLIC_SPEAKAI_API_URL', 'SPEAKAI_PUBLIC_API_URL') || '/gpu').replace(/\/+$/, ''),
+    LLM_API_KEY: pick('LLM_API_KEY', 'SPEAKAI_LLM_API_KEY'),
     DEFAULT_LLM_ENDPOINT:
-      process.env.DEFAULT_LLM_ENDPOINT ||
-      process.env.NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT ||
-      fallback.DEFAULT_LLM_ENDPOINT,
+      pick('DEFAULT_LLM_ENDPOINT', 'NEXT_PUBLIC_DEFAULT_LLM_ENDPOINT') ||
+      'https://revidapi.com/v1/chat/completions',
     DEFAULT_LLM_MODEL:
-      process.env.DEFAULT_LLM_MODEL ||
-      process.env.NEXT_PUBLIC_DEFAULT_LLM_MODEL ||
-      fallback.DEFAULT_LLM_MODEL,
+      pick('DEFAULT_LLM_MODEL', 'NEXT_PUBLIC_DEFAULT_LLM_MODEL') || 'deepseek-v4.1-flash',
+    COOKIE_SECURE: pick('COOKIE_SECURE') || 'false',
+    PG_POOL_MAX: pick('PG_POOL_MAX') || '20',
+    PG_STATEMENT_TIMEOUT_MS: pick('PG_STATEMENT_TIMEOUT_MS') || '30000',
   };
 }
-

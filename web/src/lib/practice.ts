@@ -1,11 +1,6 @@
+import { apiFetch } from './apiClient';
 import { getAuthHeaders } from './auth';
-import {
-  extractRelatedCount,
-  getRangeForPage,
-  sanitizePostgrestFilterTerm,
-  type PaginatedResult,
-} from './pagination';
-import { getSupabaseClient } from './supabase';
+import type { PaginatedResult } from './pagination';
 import type {
   AssessmentResultJson,
   PracticeAnswerRecord,
@@ -13,7 +8,6 @@ import type {
   Question,
   QuestionSet,
   SessionMode,
-  SignupTeacher,
   TaskType,
 } from './types';
 
@@ -30,95 +24,29 @@ export async function fetchPublishedSetsPage({
   examType?: string;
   level?: string;
 } = {}): Promise<PaginatedResult<QuestionSet>> {
-  const client = getSupabaseClient();
-  const { from, to, safePage, safeSize } = getRangeForPage(page, pageSize);
-  const term = sanitizePostgrestFilterTerm(search);
-
-  let matchingTeacherIds: string[] = [];
-  if (term) {
-    try {
-      const { data: teachersData } = await client.rpc('get_signup_teachers');
-      const lowered = term.toLowerCase();
-      matchingTeacherIds = ((teachersData as SignupTeacher[]) || [])
-        .filter((t) => (t.full_name || '').toLowerCase().includes(lowered))
-        .map((t) => t.id)
-        .slice(0, 50);
-    } catch {
-      matchingTeacherIds = [];
-    }
-  }
-
-  const buildQuery = (countRelation: 'questions(count)' | 'questions(id)') => {
-    let query = client
-      .from('question_sets')
-      .select(
-        `
-        id, teacher_id, title, description, level, exam_type, time_limit, created_at,
-        teacher:profiles!teacher_id(full_name),
-        ${countRelation}
-      `,
-        { count: 'exact' },
-      )
-      .eq('is_published', true)
-      .order('created_at', { ascending: false });
-
-    if (examType) query = query.eq('exam_type', examType);
-    if (level) query = query.eq('level', level);
-
-    if (term) {
-      const clauses = [`title.ilike.%${term}%`, `description.ilike.%${term}%`];
-      if (matchingTeacherIds.length > 0) {
-        clauses.push(`teacher_id.in.(${matchingTeacherIds.join(',')})`);
-      }
-      query = query.or(clauses.join(','));
-    }
-
-    return query.range(from, to);
-  };
-
-  let res = await buildQuery('questions(count)');
-  if (res.error) {
-    res = await buildQuery('questions(id)');
-  }
-  if (res.error) throw res.error;
-
-  const items = ((res.data as unknown as QuestionSet[]) || []).map((qs) => ({
-    ...qs,
-    exam_type: (qs.exam_type || 'general') as QuestionSet['exam_type'],
-    time_limit: qs.time_limit || 0,
-    teacher_name: qs.teacher?.full_name || 'Giáo viên',
-    question_count: extractRelatedCount(qs.questions),
-  }));
-
-  return {
-    items,
-    total: res.count || 0,
-    page: safePage,
-    pageSize: safeSize,
-  };
+  const params = new URLSearchParams({
+    mode: 'published',
+    page: String(page),
+    pageSize: String(pageSize),
+    search,
+    examType,
+    level,
+  });
+  return apiFetch<PaginatedResult<QuestionSet>>(`/api/question-sets?${params.toString()}`, {
+    cache: 'no-store',
+  });
 }
 
 export async function fetchSetWithQuestions(setId: string): Promise<QuestionSet & { questions: Question[] }> {
-  const client = getSupabaseClient();
-  const { data: setData, error: setError } = await client
-    .from('question_sets')
-    .select('id, teacher_id, title, description, level, exam_type, time_limit, is_published, created_at')
-    .eq('id', setId)
-    .single();
-  if (setError) throw setError;
-
-  const { data: questions, error: qError } = await client
-    .from('questions')
-    .select('*')
-    .eq('set_id', setId)
-    .order('order_num', { ascending: true });
-  if (qError) throw qError;
-
+  const data = await apiFetch<QuestionSet & { questions: Question[] }>(
+    `/api/question-sets/${encodeURIComponent(setId)}`,
+    { cache: 'no-store' },
+  );
   return {
-    ...(setData as QuestionSet),
-    exam_type: (setData as QuestionSet).exam_type || 'general',
-    time_limit: (setData as QuestionSet).time_limit || 0,
-    questions: ((questions as Question[]) || []).map((q) => {
+    ...data,
+    exam_type: data.exam_type || 'general',
+    time_limit: data.time_limit || 0,
+    questions: (data.questions || []).map((q) => {
       let tType = q.task_type;
       if (!tType && q.hint && typeof q.hint === 'string' && q.hint.startsWith('__META__:')) {
         try {
@@ -139,62 +67,40 @@ export async function fetchSetWithQuestions(setId: string): Promise<QuestionSet 
 }
 
 export async function startSession(
-  studentId: string,
+  _studentId: string,
   setId: string,
   mode: SessionMode = 'practice',
   options?: { assignmentId?: string | null; classId?: string | null },
 ): Promise<PracticeSession> {
-  const client = getSupabaseClient();
-  const { data, error } = await client
-    .from('practice_sessions')
-    .insert({
-      student_id: studentId,
+  return apiFetch<PracticeSession>('/api/practice/sessions', {
+    method: 'POST',
+    body: JSON.stringify({
       set_id: setId,
       mode: mode || 'practice',
-      status: 'in_progress',
-      ...(options?.assignmentId ? { assignment_id: options.assignmentId } : {}),
-      ...(options?.classId ? { class_id: options.classId } : {}),
-    })
-    .select()
-    .single();
-  if (error) throw error;
-  return data as PracticeSession;
+      assignment_id: options?.assignmentId || null,
+      class_id: options?.classId || null,
+    }),
+  });
 }
 
 export async function fetchActiveSession(
-  studentId: string,
+  _studentId: string,
   setId: string,
   mode: SessionMode = 'practice',
   assignmentId?: string | null,
 ): Promise<PracticeSession | null> {
   try {
-    const client = getSupabaseClient();
-    let query = client
-      .from('practice_sessions')
-      .select(
-        `
-        id, mode, status, started_at, assignment_id, class_id, is_late,
-        practice_answers (
-          id, question_id, audio_url, transcript, score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical, result_json, created_at
-        )
-      `,
-      )
-      .eq('student_id', studentId)
-      .eq('set_id', setId)
-      .eq('mode', mode)
-      .eq('status', 'in_progress')
-      .order('started_at', { ascending: false })
-      .limit(1);
-
-    if (assignmentId) {
-      query = query.eq('assignment_id', assignmentId);
-    } else {
-      query = query.is('assignment_id', null);
-    }
-
-    const { data, error } = await query.maybeSingle();
-    if (error) return null;
-    return (data as PracticeSession) || null;
+    const params = new URLSearchParams({
+      action: 'active',
+      setId,
+      mode,
+      ...(assignmentId ? { assignmentId } : {}),
+    });
+    const res = await apiFetch<{ session: PracticeSession | null }>(
+      `/api/practice/sessions?${params.toString()}`,
+      { cache: 'no-store' },
+    );
+    return res.session || null;
   } catch {
     return null;
   }
@@ -203,8 +109,9 @@ export async function fetchActiveSession(
 export async function cancelSession(sessionId?: string | null): Promise<void> {
   if (!sessionId) return;
   try {
-    const client = getSupabaseClient();
-    await client.from('practice_sessions').delete().eq('id', sessionId);
+    await apiFetch(`/api/practice/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
   } catch (e) {
     console.warn('Lỗi cancelSession:', e);
   }
@@ -226,69 +133,24 @@ export async function saveAnswer(
     result_json: AssessmentResultJson | null;
   },
 ): Promise<PracticeAnswerRecord> {
-  const client = getSupabaseClient();
-  const { data: existing } = await client
-    .from('practice_answers')
-    .select('id')
-    .eq('session_id', sessionId)
-    .eq('question_id', questionId)
-    .maybeSingle();
-
-  const payload = {
-    audio_url: payloadInput.audio_url,
-    transcript: payloadInput.transcript,
-    score_total: payloadInput.score_total,
-    score_accuracy: payloadInput.score_accuracy,
-    score_fluency: payloadInput.score_fluency,
-    score_prosodic: payloadInput.score_prosodic,
-    score_grammar: payloadInput.score_grammar ?? null,
-    score_context: payloadInput.score_context ?? null,
-    score_lexical: payloadInput.score_lexical ?? null,
-    result_json: payloadInput.result_json,
-  };
-
-  if (existing?.id) {
-    const { data, error } = await client
-      .from('practice_answers')
-      .update({
-        ...payload,
-        created_at: new Date().toISOString(),
-      })
-      .eq('id', existing.id)
-      .select()
-      .single();
-    if (error) throw error;
-    return data as PracticeAnswerRecord;
-  }
-
-  const { data, error } = await client
-    .from('practice_answers')
-    .insert({
-      session_id: sessionId,
-      question_id: questionId,
-      ...payload,
-    })
-    .select()
-    .single();
-  if (error) throw error;
-  return data as PracticeAnswerRecord;
+  return apiFetch<PracticeAnswerRecord>(
+    `/api/practice/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'save_answer',
+        question_id: questionId,
+        ...payloadInput,
+      }),
+    },
+  );
 }
 
-export function calculateBandScore(score10: number, examType = 'general') {
-  const s = Math.max(0, Math.min(10, score10 || 0));
+export function calculateBandScore(scoreBand9: number, examType = 'general') {
+  const s = Math.max(0, Math.min(9, scoreBand9 || 0));
 
   if (examType === 'ielts') {
-    let band = 4.0;
-    if (s >= 9.2) band = 9.0;
-    else if (s >= 8.5) band = 8.5;
-    else if (s >= 7.8) band = 8.0;
-    else if (s >= 7.2) band = 7.5;
-    else if (s >= 6.5) band = 7.0;
-    else if (s >= 5.8) band = 6.5;
-    else if (s >= 5.0) band = 6.0;
-    else if (s >= 4.2) band = 5.5;
-    else if (s >= 3.5) band = 5.0;
-    else if (s >= 2.8) band = 4.5;
+    const band = s <= 0 ? 0 : Math.min(9.0, Math.max(1.0, Math.round(s * 2) / 2));
 
     let desc = 'Cần cải thiện';
     if (band >= 8.0) desc = 'Rất tốt / Thành thạo';
@@ -310,11 +172,11 @@ export function calculateBandScore(score10: number, examType = 'general') {
     let desc = 'Sơ cấp (Chưa đạt B1)';
     let badgeClass = 'badge-vstep-a2';
 
-    if (s >= 8.5) {
+    if (s >= 7.5) {
       level = 'Bậc 5 / C1';
       desc = 'Cao cấp (C1 - Thành thạo)';
       badgeClass = 'badge-vstep-c1';
-    } else if (s >= 6.5) {
+    } else if (s >= 5.5) {
       level = 'Bậc 4 / B2';
       desc = 'Trung cấp cao (B2 - Đạt chuẩn)';
       badgeClass = 'badge-vstep-b2';
@@ -335,7 +197,7 @@ export function calculateBandScore(score10: number, examType = 'general') {
 
   if (examType === 'toeic') {
     let toeicScore = Math.round((s / 9) * 200);
-    toeicScore = Math.min(200, Math.round(toeicScore / 10) * 10);
+    toeicScore = Math.min(200, Math.max(0, Math.round(toeicScore / 10) * 10));
     let level = 3;
     let desc = 'Level 1-3 (0-70) - Cần cải thiện';
 
@@ -366,99 +228,36 @@ export function calculateBandScore(score10: number, examType = 'general') {
   }
 
   let rank = 'Sơ cấp (Cần rèn luyện)';
-  if (s >= 8.5) rank = 'Xuất sắc';
-  else if (s >= 7.0) rank = 'Tốt';
+  if (s >= 7.5) rank = 'Xuất sắc';
+  else if (s >= 6.5) rank = 'Tốt';
   else if (s >= 5.0) rank = 'Khá';
 
   return {
-    band: `Band ${s.toFixed(1)} / 9.0`,
+    band: `${s.toFixed(1)} / 9.0`,
     badgeClass: s >= 7.0 ? 'badge-general-high' : s >= 5.0 ? 'badge-general-mid' : 'badge-general-low',
-    title: 'IELTS Speaking Band',
+    title: 'Speaking Tổng quát',
     description: rank,
     rawBand: s,
   };
 }
 
 export async function completeSession(sessionId: string, examBand: string | null = null) {
-  const client = getSupabaseClient();
-  const { data: answers, error: aErr } = await client
-    .from('practice_answers')
-    .select(
-      'score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical',
-    )
-    .eq('session_id', sessionId);
-  if (aErr) throw aErr;
-
-  const list = (answers as PracticeAnswerRecord[]) || [];
-  const valid = list.filter((a) => a.score_total != null);
-  const count = valid.length;
-
-  let avgTotal = 0;
-  let avgAcc = 0;
-  let avgFlu = 0;
-  let avgPro = 0;
-  let avgGrammar = 0;
-  let avgContext = 0;
-  let avgLexical = 0;
-  let countGrammar = 0;
-  let countContext = 0;
-  let countLexical = 0;
-
-  if (count > 0) {
-    for (const a of list) {
-      avgTotal += a.score_total || 0;
-      avgAcc += a.score_accuracy || 0;
-      avgFlu += a.score_fluency || 0;
-      avgPro += a.score_prosodic || 0;
-      if (a.score_grammar != null) {
-        avgGrammar += a.score_grammar;
-        countGrammar++;
-      }
-      if (a.score_context != null) {
-        avgContext += a.score_context;
-        countContext++;
-      }
-      if (a.score_lexical != null) {
-        avgLexical += a.score_lexical;
-        countLexical++;
-      }
-    }
-    avgTotal /= count;
-    avgAcc /= count;
-    avgFlu /= count;
-    avgPro /= count;
-    avgGrammar = countGrammar > 0 ? avgGrammar / countGrammar : 0;
-    avgContext = countContext > 0 ? avgContext / countContext : 0;
-    avgLexical = countLexical > 0 ? avgLexical / countLexical : 0;
-  }
-
-  const updates: Record<string, unknown> = {
-    status: 'completed',
-    score_total: avgTotal,
-    score_accuracy: avgAcc,
-    score_fluency: avgFlu,
-    score_prosodic: avgPro,
-    score_grammar: avgGrammar > 0 ? avgGrammar : null,
-    score_context: avgContext > 0 ? avgContext : null,
-    score_lexical: avgLexical > 0 ? avgLexical : null,
-    completed_at: new Date().toISOString(),
-  };
-
-  if (examBand) updates.exam_band = examBand;
-
-  const { error } = await client.from('practice_sessions').update(updates).eq('id', sessionId);
-  if (error) throw error;
-
-  return {
-    score_total: avgTotal,
-    score_accuracy: avgAcc,
-    score_fluency: avgFlu,
-    score_prosodic: avgPro,
-    score_grammar: avgGrammar > 0 ? avgGrammar : null,
-    score_context: avgContext > 0 ? avgContext : null,
-    score_lexical: avgLexical > 0 ? avgLexical : null,
-    exam_band: examBand,
-  };
+  return apiFetch<{
+    score_total: number;
+    score_accuracy: number;
+    score_fluency: number;
+    score_prosodic: number;
+    score_grammar: number | null;
+    score_context: number | null;
+    score_lexical: number | null;
+    exam_band: string | null;
+  }>(`/api/practice/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'complete',
+      exam_band: examBand,
+    }),
+  });
 }
 
 export async function fetchSessionHistoryPage(
@@ -475,103 +274,41 @@ export async function fetchSessionHistoryPage(
     mode?: 'all' | SessionMode;
   } = {},
 ): Promise<PaginatedResult<PracticeSession>> {
-  const client = getSupabaseClient();
-  const { from, to, safePage, safeSize } = getRangeForPage(page, pageSize);
-  const term = sanitizePostgrestFilterTerm(search);
-
-  let matchingSetIds: string[] = [];
-  if (term) {
-    const { data: setsData } = await client
-      .from('question_sets')
-      .select('id')
-      .ilike('title', `%${term}%`)
-      .limit(50);
-    matchingSetIds = ((setsData as Array<{ id: string }>) || []).map((qs) => qs.id);
-    if (matchingSetIds.length === 0) {
-      return { items: [], total: 0, page: safePage, pageSize: safeSize };
-    }
-  }
-
-  let query = client
-    .from('practice_sessions')
-    .select(
-      `
-      id, mode, status, assignment_id, class_id, is_late,
-      score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical, exam_band,
-      teacher_comment, reviewed_by, reviewed_at,
-      started_at, completed_at,
-      question_set:question_sets(id, title, level, exam_type)
-    `,
-      { count: 'exact' },
-    )
-    .eq('student_id', studentId)
-    .in('status', ['completed', 'reviewed'])
-    .order('completed_at', { ascending: false, nullsFirst: false });
-
-  if (mode !== 'all') query = query.eq('mode', mode);
-  if (term && matchingSetIds.length > 0) {
-    query = query.in('set_id', matchingSetIds);
-  }
-
-  const { data, count, error } = await query.range(from, to);
-  if (error) throw error;
-
-  return {
-    items: (data as PracticeSession[]) || [],
-    total: count || 0,
-    page: safePage,
-    pageSize: safeSize,
-  };
+  const params = new URLSearchParams({
+    action: 'history',
+    studentId,
+    page: String(page),
+    pageSize: String(pageSize),
+    search,
+    mode,
+  });
+  return apiFetch<PaginatedResult<PracticeSession>>(`/api/practice/sessions?${params.toString()}`, {
+    cache: 'no-store',
+  });
 }
 
 export async function fetchSessionDetail(sessionId: string): Promise<PracticeSession> {
-  const client = getSupabaseClient();
-  const { data: session, error: sErr } = await client
-    .from('practice_sessions')
-    .select(
-      `
-      id, mode, status, assignment_id, class_id, is_late,
-      score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical, exam_band,
-      teacher_comment, reviewed_by, reviewed_at,
-      started_at, completed_at,
-      question_set:question_sets(id, title, level, exam_type, description)
-    `,
-    )
-    .eq('id', sessionId)
-    .single();
-  if (sErr) throw sErr;
-
-  const { data: answers, error: aErr } = await client
-    .from('practice_answers')
-    .select(
-      `
-      id, question_id, audio_url, transcript, score_total, score_accuracy, score_fluency, score_prosodic, score_grammar, score_context, score_lexical, result_json, created_at,
-      question:questions(id, order_num, part_title, question_text, prep_time, response_time)
-    `,
-    )
-    .eq('session_id', sessionId)
-    .order('created_at', { ascending: true });
-  if (aErr) throw aErr;
-
-  return {
-    ...(session as PracticeSession),
-    answers: (answers as PracticeAnswerRecord[]) || [],
-  };
+  return apiFetch<PracticeSession>(`/api/practice/sessions/${encodeURIComponent(sessionId)}`, {
+    cache: 'no-store',
+  });
 }
 
 export async function uploadPracticeAudio(
-  studentId: string,
+  _studentId: string,
   audioBlob: Blob,
   filename: string,
 ): Promise<string> {
-  const client = getSupabaseClient();
-  const path = `practice/${studentId}/${Date.now()}_${filename}`;
-  const { error } = await client.storage
-    .from('speakai-audio')
-    .upload(path, audioBlob, { upsert: false, contentType: audioBlob.type || 'audio/webm' });
-  if (error) throw error;
-  const { data: urlData } = client.storage.from('speakai-audio').getPublicUrl(path);
-  return urlData.publicUrl;
+  const form = new FormData();
+  form.append('folder', 'practice');
+  form.append('filename', filename);
+  form.append('unique', 'true');
+  form.append('file', audioBlob, filename);
+
+  const res = await apiFetch<{ url: string }>('/api/media/upload', {
+    method: 'POST',
+    body: form,
+  });
+  return res.url;
 }
 
 export async function detectVoiceActivity(
@@ -723,6 +460,7 @@ export async function assessSingleAnswer(
   const authHeaders = await getAuthHeaders();
   const startRes = await fetch(`${cleanApi}/assess_practice`, {
     method: 'POST',
+    credentials: 'include',
     headers: authHeaders,
     body: formData,
   });
@@ -743,6 +481,7 @@ export async function assessSingleAnswer(
   while (true) {
     await new Promise((r) => setTimeout(r, 2000));
     const statusRes = await fetch(`${cleanApi}/assess_status/${taskId}`, {
+      credentials: 'include',
       headers: await getAuthHeaders(),
     });
     if (!statusRes.ok) {
@@ -769,13 +508,13 @@ export async function assessSingleAnswer(
 }
 
 export async function submitTeacherReview(sessionId: string, comment: string) {
-  const client = getSupabaseClient();
-  const { data, error } = await client.rpc('teacher_review_session', {
-    p_session_id: sessionId,
-    p_comment: (comment || '').trim(),
+  return apiFetch<PracticeSession>(`/api/practice/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      action: 'review',
+      comment: (comment || '').trim(),
+    }),
   });
-  if (error) throw error;
-  return data as PracticeSession;
 }
 
 let sharedAudioCtx: AudioContext | null = null;

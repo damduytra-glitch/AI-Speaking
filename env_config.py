@@ -1,20 +1,16 @@
-"""Centralized secret and environment configuration loader for SpeakAI-Eval.
+"""Centralized secret and environment configuration loader for SpeakAI-Eval Local & Docker.
 
-All Python scripts, backend API endpoints, and the frontend config sync script
-read credentials from one source of truth:
+All Python scripts and backend AI endpoints read configuration from:
   1. `<repo>/.env` (loaded into process environment without overriding real env vars)
   2. Process environment variables (`os.environ`)
-  3. Kaggle Secrets (`kaggle_secrets.UserSecretsClient`) when running inside Kaggle
-
-Private backend keys (e.g. `HF_TOKEN`, `SUPABASE_SERVICE_ROLE_KEY`, `LLM_API_KEY`) stay strictly
-server-side and are NEVER exported to `web/.env.local`.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Tuple
+from urllib.parse import quote_plus
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = ROOT / ".env"
@@ -67,7 +63,7 @@ def load_project_env(env_path: str | Path | None = None, *, override: bool = Fal
 
 
 def get_secret(name: str, default: str = "", *, aliases: Tuple[str, ...] = ()) -> str:
-    """Resolve a secret from `.env` / environment variables / Kaggle Secrets."""
+    """Resolve a secret from `.env` or environment variables."""
     load_project_env()
     candidates = (name, *aliases)
 
@@ -76,38 +72,25 @@ def get_secret(name: str, default: str = "", *, aliases: Tuple[str, ...] = ()) -
         if val:
             return val
 
-    try:
-        from kaggle_secrets import UserSecretsClient
-
-        client = UserSecretsClient()
-        for key in candidates:
-            try:
-                val = (client.get_secret(key) or "").strip()
-                if val:
-                    return val
-            except Exception:
-                continue
-    except Exception:
-        pass
-
     return default
 
 
-def get_supabase_config() -> Tuple[str, str]:
-    """Return `(supabase_url, supabase_key)` with zero hardcoded fallbacks."""
-    url = get_secret("SUPABASE_URL").rstrip("/")
-    key = get_secret(
-        "SUPABASE_ANON_KEY",
-        aliases=("SUPABASE_KEY", "SUPABASE_SERVICE_ROLE_KEY"),
-    )
-    return url, key
+def get_database_url() -> str:
+    """Return PostgreSQL connection URI from `DATABASE_URL` or `POSTGRES_*` env vars."""
+    direct = get_secret("DATABASE_URL")
+    if direct:
+        return direct
+    user = get_secret("POSTGRES_USER", default="speakai")
+    password = get_secret("POSTGRES_PASSWORD", default="speakai_pg_2026")
+    host = get_secret("POSTGRES_HOST", default="127.0.0.1")
+    port = get_secret("POSTGRES_PORT", default="5432")
+    db = get_secret("POSTGRES_DB", default="speakai")
+    return f"postgresql://{quote_plus(user)}:{quote_plus(password)}@{host}:{port}/{db}"
 
 
-def get_supabase_service_config() -> Tuple[str, str]:
-    """Return `(supabase_url, supabase_service_role_key)` strictly for server-side callers."""
-    url = get_secret("SUPABASE_URL").rstrip("/")
-    service_key = get_secret("SUPABASE_SERVICE_ROLE_KEY")
-    return url, service_key
+def get_jwt_secret() -> str:
+    """Return shared HMAC-SHA256 JWT secret used to verify web auth tokens."""
+    return get_secret("JWT_SECRET", default="speakai_jwt_secret_key_2026_local")
 
 
 def get_llm_api_key() -> str:
@@ -116,24 +99,3 @@ def get_llm_api_key() -> str:
         "LLM_API_KEY",
         aliases=("SPEAKAI_LLM_API_KEY",),
     )
-
-
-def get_hf_token() -> str:
-    """Return optional HuggingFace token from centralized env/Kaggle secrets."""
-    return get_secret("HF_TOKEN", aliases=("HUGGINGFACE_HUB_TOKEN", "HUGGINGFACE_TOKEN"))
-
-
-def get_frontend_config() -> Dict[str, str]:
-    """Return public and server-safe settings for Next.js configuration."""
-    load_project_env()
-    llm_endpoint = get_secret("DEFAULT_LLM_ENDPOINT", default=DEFAULT_LLM_ENDPOINT)
-    llm_model = get_secret("DEFAULT_LLM_MODEL", default=DEFAULT_LLM_MODEL)
-    return {
-        "SUPABASE_URL": get_secret("SUPABASE_URL").rstrip("/"),
-        "SUPABASE_ANON_KEY": get_secret("SUPABASE_ANON_KEY", aliases=("SUPABASE_KEY",)),
-        "SUPABASE_SERVICE_ROLE_KEY": get_secret("SUPABASE_SERVICE_ROLE_KEY"),
-        "DEFAULT_LLM_ENDPOINT": llm_endpoint,
-        "DEFAULT_LLM_MODEL": llm_model,
-        "SPEAKAI_API_URL": get_secret("SPEAKAI_API_URL").rstrip("/"),
-    }
-

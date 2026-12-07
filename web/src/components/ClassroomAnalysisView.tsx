@@ -18,6 +18,7 @@ import { getAuthHeaders } from '@/lib/auth';
 import {
   deleteClassroomAnalysis,
   fetchClassLessons,
+  fetchClassMembers,
   fetchClassroomAnalysesPage,
   fetchMyManagedClasses,
   saveClassroomAnalysis,
@@ -80,6 +81,7 @@ function triggerFileDownload(filename: string, content: string, mimeType: string
 
 export function ClassroomAnalysisView({
   mode,
+  profiles = [],
   lockedProfile,
   gpuUrl,
   initialClassId = '',
@@ -90,11 +92,18 @@ export function ClassroomAnalysisView({
 
   const [subTab, setSubTab] = useState<'analyze' | 'history'>('analyze');
 
-  // Optional Class / Lesson linking
+  // Optional Class / Lesson / Teacher linking
   const [classes, setClasses] = useState<ClassRecord[]>([]);
   const [selectedClassId, setSelectedClassId] = useState(initialClassId);
   const [lessons, setLessons] = useState<LessonRecord[]>([]);
   const [selectedLessonId, setSelectedLessonId] = useState(initialLessonId);
+  const teacherOptions = useMemo(
+    () => (profiles || []).filter((p) => p.status === 'active' && (p.role === 'teacher' || p.role === 'admin')),
+    [profiles],
+  );
+  const [selectedTeacherId, setSelectedTeacherId] = useState(
+    mode === 'teacher_self' ? lockedProfile?.id || '' : '',
+  );
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
@@ -131,10 +140,30 @@ export function ClassroomAnalysisView({
       setSelectedLessonId('');
       return;
     }
-    fetchClassLessons(selectedClassId)
-      .then((list) => setLessons(list))
-      .catch(() => setLessons([]));
-  }, [selectedClassId]);
+    let cancelled = false;
+    Promise.all([
+      fetchClassLessons(selectedClassId).catch(() => [] as LessonRecord[]),
+      mode === 'admin' ? fetchClassMembers(selectedClassId).catch(() => []) : Promise.resolve([]),
+    ]).then(([lessonList, members]) => {
+      if (cancelled) return;
+      setLessons(lessonList);
+      if (mode === 'admin' && members.length > 0) {
+        const activeTeachers = members.filter(
+          (m) =>
+            m.status === 'active' &&
+            (m.member_role === 'lead_teacher' || m.member_role === 'assistant'),
+        );
+        const lead =
+          activeTeachers.find((m) => m.member_role === 'lead_teacher') || activeTeachers[0];
+        if (lead?.user_id) {
+          setSelectedTeacherId(lead.user_id);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, selectedClassId]);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -159,9 +188,12 @@ export function ClassroomAnalysisView({
 
   const handleSaveAnalysis = async () => {
     if (!result || !metaInfo) return;
-    const teacherId = lockedProfile?.id;
+    const teacherId =
+      mode === 'admin'
+        ? selectedTeacherId || lockedProfile?.id || ''
+        : lockedProfile?.id || '';
     if (!teacherId) {
-      showToast('Không xác định được tài khoản để lưu kết quả.', 'danger');
+      showToast('Không xác định được tài khoản giáo viên để lưu kết quả.', 'danger');
       return;
     }
     setSavingToDb(true);
@@ -289,7 +321,31 @@ export function ClassroomAnalysisView({
             fileName: audioFile.name,
             processingSec: task.processing_time_sec,
           });
-          showToast('Phân tích tiết học hoàn tất!', 'success');
+          const effectiveTeacherId =
+            mode === 'admin'
+              ? selectedTeacherId || lockedProfile?.id || ''
+              : lockedProfile?.id || '';
+          if (selectedClassId && effectiveTeacherId) {
+            try {
+              const autoSaved = await saveClassroomAnalysis({
+                class_id: selectedClassId,
+                lesson_id: selectedLessonId || null,
+                teacher_id: effectiveTeacherId,
+                file_name: audioFile.name,
+                result: task.result,
+              });
+              setSavedRecordId(autoSaved.id);
+              void loadHistory();
+              showToast('Phân tích hoàn tất và đã tự động lưu vào lớp học!', 'success');
+            } catch {
+              showToast(
+                'Phân tích hoàn tất nhưng chưa tự động lưu được — bạn có thể bấm Lưu thủ công.',
+                'info',
+              );
+            }
+          } else {
+            showToast('Phân tích tiết học hoàn tất!', 'success');
+          }
           break;
         }
         if (task.status === 'error') {
@@ -500,6 +556,11 @@ export function ClassroomAnalysisView({
                               Buổi {rec.lesson.lesson_no}: {rec.lesson.title}
                             </span>
                           )}
+                          {rec.teacher?.full_name && (
+                            <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-700">
+                              GV: {rec.teacher.full_name}
+                            </span>
+                          )}
                           <span className="tabular-nums">
                             {new Date(rec.created_at).toLocaleDateString('vi-VN')}
                           </span>
@@ -569,52 +630,77 @@ export function ClassroomAnalysisView({
       ) : (
       <>
       <div className="section-card space-y-5">
-        {classes.length > 0 && (
-          <div className="grid gap-3 sm:grid-cols-2 border-b border-slate-200 pb-4">
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold uppercase text-slate-600">
-                Gắn vào Lớp học (tùy chọn)
-              </label>
-              <select
-                value={selectedClassId}
-                onChange={(e) => {
-                  setSelectedClassId(e.target.value);
-                  setSelectedLessonId('');
-                }}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
-              >
-                <option value="">-- Không gắn lớp (Phân tích nhanh) --</option>
-                {classes.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name} ({c.code})
+        {(classes.length > 0 || mode === 'admin') && (
+          <div className={`grid gap-3 border-b border-slate-200 pb-4 ${mode === 'admin' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}>
+            {classes.length > 0 && (
+              <>
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold uppercase text-slate-600">
+                    Gắn vào Lớp học (tùy chọn)
+                  </label>
+                  <select
+                    value={selectedClassId}
+                    onChange={(e) => {
+                      setSelectedClassId(e.target.value);
+                      setSelectedLessonId('');
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                  >
+                    <option value="">-- Không gắn lớp (Phân tích nhanh) --</option>
+                    {classes.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold uppercase text-slate-600">
+                    Gắn vào Buổi học (tùy chọn)
+                  </label>
+                  <select
+                    value={selectedLessonId}
+                    onChange={(e) => setSelectedLessonId(e.target.value)}
+                    disabled={!selectedClassId || lessons.length === 0}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
+                  >
+                    <option value="">
+                      {!selectedClassId
+                        ? '-- Chọn lớp trước --'
+                        : lessons.length === 0
+                          ? '-- Lớp chưa có buổi học --'
+                          : '-- Không gắn buổi cụ thể --'}
+                    </option>
+                    {lessons.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        Buổi {l.lesson_no}: {l.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </>
+            )}
+            {mode === 'admin' && (
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold uppercase text-slate-600">
+                  Giáo viên phụ trách tiết dạy
+                </label>
+                <select
+                  value={selectedTeacherId}
+                  onChange={(e) => setSelectedTeacherId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                >
+                  <option value="">
+                    -- Mặc định: {lockedProfile?.full_name || 'Admin hiện tại'} --
                   </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-semibold uppercase text-slate-600">
-                Gắn vào Buổi học (tùy chọn)
-              </label>
-              <select
-                value={selectedLessonId}
-                onChange={(e) => setSelectedLessonId(e.target.value)}
-                disabled={!selectedClassId || lessons.length === 0}
-                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:bg-slate-50 disabled:text-slate-400"
-              >
-                <option value="">
-                  {!selectedClassId
-                    ? '-- Chọn lớp trước --'
-                    : lessons.length === 0
-                      ? '-- Lớp chưa có buổi học --'
-                      : '-- Không gắn buổi cụ thể --'}
-                </option>
-                {lessons.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    Buổi {l.lesson_no}: {l.title}
-                  </option>
-                ))}
-              </select>
-            </div>
+                  {teacherOptions.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.full_name} ({t.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         )}
         <div className="grid gap-5 lg:grid-cols-12 items-start">
@@ -738,7 +824,7 @@ export function ClassroomAnalysisView({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {lockedProfile?.id && (
+                {(lockedProfile?.id || selectedTeacherId) && (
                   <button
                     type="button"
                     disabled={savingToDb || Boolean(savedRecordId)}

@@ -16,6 +16,7 @@ import {
   Loader2,
   Mic,
   Play,
+  RotateCcw,
   Save,
   SkipForward,
   Timer,
@@ -87,6 +88,10 @@ interface LocalAnswerEntry {
   result_json: AssessmentResultJson | null;
 }
 
+type ExamTaskOutcome =
+  | { status: 'ok'; question: Question; entry: LocalAnswerEntry }
+  | { status: 'error'; question: Question; error: string };
+
 function formatTimerClock(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
@@ -108,7 +113,7 @@ export function PracticeSessionRunner({
   const questions = useMemo(() => questionSet.questions || [], [questionSet.questions]);
 
   const [sessionId, setSessionId] = useState<string | null>(initialSession?.id || null);
-  const [phase, setPhase] = useState<'active' | 'finalizing' | 'summary'>('active');
+  const [phase, setPhase] = useState<'active' | 'finalizing' | 'exam_retry' | 'summary'>('active');
   const [currentIndex, setCurrentIndex] = useState(() => {
     if (mode === 'practice' && initialSession?.practice_answers?.length) {
       const answeredIds = new Set(initialSession.practice_answers.map((a) => a.question_id));
@@ -154,8 +159,15 @@ export function PracticeSessionRunner({
   // Exam-mode timer & queue state
   const [examStep, setExamStep] = useState<'ready' | 'prep' | 'record'>('ready');
   const [timeLeft, setTimeLeft] = useState(0);
+  const [startingExam, setStartingExam] = useState(false);
+  const [retryingExamFailed, setRetryingExamFailed] = useState(false);
   const [examExitConfirmOpen, setExamExitConfirmOpen] = useState(false);
-  const examTasksRef = useRef<Array<Promise<LocalAnswerEntry>>>([]);
+  const [examSucceededMap, setExamSucceededMap] = useState<Record<string, LocalAnswerEntry>>({});
+  const [examFailedItems, setExamFailedItems] = useState<Array<{ question: Question; error: string }>>([]);
+  const [examSaveError, setExamSaveError] = useState<string | null>(null);
+  const examSessionIdRef = useRef<string | null>(initialSession?.id || null);
+  const examBlobsRef = useRef<Record<string, Blob>>({});
+  const examTasksRef = useRef<Array<Promise<ExamTaskOutcome>>>([]);
   const examSubmittedIndicesRef = useRef<Set<number>>(new Set());
 
   // Summary state
@@ -207,7 +219,7 @@ export function PracticeSessionRunner({
   }, [recording]);
 
   useEffect(() => {
-    const isActive = phase === 'active' || phase === 'finalizing';
+    const isActive = phase === 'active' || phase === 'finalizing' || phase === 'exam_retry';
     onSessionGuardChange(isActive);
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       if (isActive) {
@@ -430,10 +442,19 @@ export function PracticeSessionRunner({
   };
 
   // PRACTICE MODE: Complete & View Summary
+  const isMandatoryAssignment = Boolean(assignment);
+
   const handleFinishPractice = async () => {
     const answeredCount = Object.keys(answersMap).length;
     if (answeredCount === 0) {
       showToast('Bạn cần chấm ít nhất 1 câu trả lời trước khi hoàn tất.', 'danger');
+      return;
+    }
+    if (isMandatoryAssignment && answeredCount < questions.length) {
+      showToast(
+        `Bài tập được giao yêu cầu hoàn thành đủ ${questions.length} câu trước khi nộp (hiện mới chấm ${answeredCount}/${questions.length} câu). Bạn có thể bấm "Lưu nháp" để làm tiếp sau.`,
+        'danger',
+      );
       return;
     }
     if (!sessionId) return;
@@ -475,20 +496,19 @@ export function PracticeSessionRunner({
   // =========================================================================
   // EXAM MODE: Automated Prep -> Record -> Background Assess -> Summary
   // =========================================================================
-  const finalizeExam = useCallback(async () => {
-    setPhase('finalizing');
-    stopRecorderAndStream();
-    try {
-      const settled = await Promise.all(examTasksRef.current);
-      const examSession = await startSession(currentUser.id, questionSet.id, 'exam', {
-        assignmentId: assignment?.id || null,
-        classId: assignment?.class_id || null,
-      });
-      setSessionId(examSession.id);
+  const commitExamAnswersAndComplete = useCallback(
+    async (finalEntriesMap: Record<string, LocalAnswerEntry>) => {
+      const activeSessionId = examSessionIdRef.current || sessionId;
+      if (!activeSessionId) {
+        throw new Error('Không tìm thấy phiên thi hợp lệ để lưu kết quả.');
+      }
 
-      const newMap: Record<string, LocalAnswerEntry> = {};
-      for (const entry of settled) {
-        await saveAnswer(examSession.id, entry.question.id, {
+      const orderedEntries = questions
+        .map((q) => finalEntriesMap[q.id])
+        .filter((item): item is LocalAnswerEntry => Boolean(item));
+
+      for (const entry of orderedEntries) {
+        await saveAnswer(activeSessionId, entry.question.id, {
           audio_url: entry.audio_url,
           transcript: entry.transcript,
           score_total: entry.score_total,
@@ -500,32 +520,125 @@ export function PracticeSessionRunner({
           score_lexical: entry.score_lexical,
           result_json: entry.result_json,
         });
-        newMap[entry.question.id] = entry;
       }
 
-      const rawAvg = settled.length
-        ? settled.reduce((s, e) => s + e.score_total, 0) / settled.length
+      const rawAvg = orderedEntries.length
+        ? orderedEntries.reduce((s, e) => s + e.score_total, 0) / orderedEntries.length
         : 0;
       const bandInfo = calculateBandScore(rawAvg, questionSet.exam_type);
-      const completed = await completeSession(examSession.id, bandInfo.band);
-      setAnswersMap(newMap);
+      const completed = await completeSession(activeSessionId, bandInfo.band);
+      examBlobsRef.current = {};
+      setExamFailedItems([]);
+      setExamSucceededMap({});
+      setExamSaveError(null);
+      setAnswersMap(finalEntriesMap);
       setSummaryTotals(completed);
       setPhase('summary');
       showToast('Đã hoàn tất & chấm điểm toàn bộ bài thi thử!', 'success');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Lỗi tổng hợp bài thi', 'danger');
-      onExit();
+    },
+    [questionSet.exam_type, questions, sessionId, showToast],
+  );
+
+  const finalizeExam = useCallback(async () => {
+    setPhase('finalizing');
+    stopRecorderAndStream();
+    const settled = await Promise.all(examTasksRef.current);
+    const okMap: Record<string, LocalAnswerEntry> = {};
+    const failed: Array<{ question: Question; error: string }> = [];
+
+    for (const item of settled) {
+      if (item.status === 'ok') {
+        okMap[item.question.id] = item.entry;
+      } else {
+        failed.push({ question: item.question, error: item.error });
+      }
     }
-  }, [
-    assignment?.class_id,
-    assignment?.id,
-    currentUser.id,
-    onExit,
-    questionSet.exam_type,
-    questionSet.id,
-    showToast,
-    stopRecorderAndStream,
-  ]);
+
+    setExamSucceededMap(okMap);
+    setExamFailedItems(failed);
+    setExamSaveError(null);
+
+    if (failed.length > 0) {
+      setPhase('exam_retry');
+      showToast(
+        `Có ${failed.length} câu gặp lỗi kết nối khi chấm điểm. Vui lòng thử chấm lại hoặc hủy lượt thi.`,
+        'danger',
+      );
+      return;
+    }
+
+    try {
+      await commitExamAnswersAndComplete(okMap);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi lưu kết quả bài thi';
+      setExamSaveError(msg);
+      setPhase('exam_retry');
+      showToast(msg, 'danger');
+    }
+  }, [commitExamAnswersAndComplete, showToast, stopRecorderAndStream]);
+
+  const handleRetryExamFailed = async () => {
+    if (retryingExamFailed) return;
+    setRetryingExamFailed(true);
+    setExamSaveError(null);
+    try {
+      const nextOkMap: Record<string, LocalAnswerEntry> = { ...examSucceededMap };
+      const stillFailed: Array<{ question: Question; error: string }> = [];
+
+      for (const item of examFailedItems) {
+        const blob = examBlobsRef.current[item.question.id];
+        if (!blob) {
+          stillFailed.push({
+            question: item.question,
+            error: 'Không tìm thấy bản ghi âm gốc trong bộ nhớ.',
+          });
+          continue;
+        }
+        try {
+          const entry = await evaluateRecordedBlob(item.question, blob);
+          nextOkMap[item.question.id] = entry;
+        } catch (err) {
+          stillFailed.push({
+            question: item.question,
+            error: err instanceof Error ? err.message : 'Lỗi kết nối máy chủ chấm điểm',
+          });
+        }
+      }
+
+      setExamSucceededMap(nextOkMap);
+      setExamFailedItems(stillFailed);
+
+      if (stillFailed.length > 0) {
+        showToast(`Vẫn còn ${stillFailed.length} câu chưa chấm được.`, 'danger');
+        return;
+      }
+
+      await commitExamAnswersAndComplete(nextOkMap);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi lưu kết quả bài thi';
+      setExamSaveError(msg);
+      showToast(msg, 'danger');
+    } finally {
+      setRetryingExamFailed(false);
+    }
+  };
+
+  const handleCancelExamAndExit = async () => {
+    stopRecorderAndStream();
+    examBlobsRef.current = {};
+    const activeSessionId = examSessionIdRef.current || sessionId;
+    if (activeSessionId) {
+      try {
+        await cancelSession(activeSessionId);
+      } catch {
+        // ignore cleanup failure on exit
+      }
+      examSessionIdRef.current = null;
+      setSessionId(null);
+    }
+    setExamExitConfirmOpen(false);
+    onExit();
+  };
 
   const startExamQuestionRecording = useCallback(
     async (qIdx: number) => {
@@ -559,19 +672,14 @@ export function PracticeSessionRunner({
           setRecording(false);
 
           const blob = new Blob(chunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-          const taskPromise = evaluateRecordedBlob(q, blob).catch(() => ({
-            question: q,
-            transcript: '',
-            score_total: 1.0,
-            score_accuracy: 1.0,
-            score_fluency: 1.0,
-            score_prosodic: 1.0,
-            score_grammar: q.task_type === 'read_aloud' ? null : 1.0,
-            score_context: q.task_type === 'read_aloud' ? null : 1.0,
-            score_lexical: q.task_type === 'read_aloud' ? null : 1.0,
-            audio_url: null,
-            result_json: null,
-          }));
+          examBlobsRef.current[q.id] = blob;
+          const taskPromise: Promise<ExamTaskOutcome> = evaluateRecordedBlob(q, blob)
+            .then((entry) => ({ status: 'ok' as const, question: q, entry }))
+            .catch((err) => ({
+              status: 'error' as const,
+              question: q,
+              error: err instanceof Error ? err.message : 'Lỗi kết nối máy chủ chấm điểm',
+            }));
           examTasksRef.current.push(taskPromise);
 
           if (qIdx + 1 < questions.length) {
@@ -593,6 +701,14 @@ export function PracticeSessionRunner({
         recorderRef.current = recorder;
         setRecording(true);
       } catch (err) {
+        if (examSessionIdRef.current) {
+          try {
+            await cancelSession(examSessionIdRef.current);
+          } catch {
+            // ignore cleanup failure
+          }
+          examSessionIdRef.current = null;
+        }
         showToast(
           err instanceof Error ? `Không thể mở micro: ${err.message}` : 'Lỗi micro trong khi thi',
           'danger',
@@ -603,23 +719,44 @@ export function PracticeSessionRunner({
     [evaluateRecordedBlob, finalizeExam, onExit, questions, showToast],
   );
 
-  const handleStartExam = () => {
+  const handleStartExam = async () => {
     if (!gpuUrl.trim()) {
       showToast('Hệ thống chấm điểm hiện chưa sẵn sàng. Vui lòng thử lại sau.', 'danger');
       return;
     }
     const firstQ = questions[0];
-    if (!firstQ) return;
-    examTasksRef.current = [];
-    examSubmittedIndicesRef.current = new Set();
-    setCurrentIndex(0);
-    const prep = firstQ.prep_time ?? 15;
-    if (prep > 0) {
-      playBeep(660, 0.12);
-      setExamStep('prep');
-      setTimeLeft(prep);
-    } else {
-      startExamQuestionRecording(0);
+    if (!firstQ || startingExam) return;
+
+    setStartingExam(true);
+    try {
+      const created = await startSession(currentUser.id, questionSet.id, 'exam', {
+        assignmentId: assignment?.id || null,
+        classId: assignment?.class_id || null,
+      });
+      setSessionId(created.id);
+      examSessionIdRef.current = created.id;
+      examTasksRef.current = [];
+      examSubmittedIndicesRef.current = new Set();
+      examBlobsRef.current = {};
+      setExamFailedItems([]);
+      setExamSucceededMap({});
+      setExamSaveError(null);
+      setCurrentIndex(0);
+      const prep = firstQ.prep_time ?? 15;
+      if (prep > 0) {
+        playBeep(660, 0.12);
+        setExamStep('prep');
+        setTimeLeft(prep);
+      } else {
+        await startExamQuestionRecording(0);
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Không thể khởi tạo lượt thi thử',
+        'danger',
+      );
+    } finally {
+      setStartingExam(false);
     }
   };
 
@@ -652,6 +789,8 @@ export function PracticeSessionRunner({
   // =========================================================================
   // SUMMARY SCORECARD VIEW
   // =========================================================================
+  const bandLabel = questionSet.exam_type === 'ielts' ? 'IELTS Band / 9.0' : 'Thang điểm / 9.0';
+
   if (phase === 'summary' && summaryTotals) {
     const entries = Object.values(answersMap);
     const bandInfo = calculateBandScore(summaryTotals.score_total, questionSet.exam_type);
@@ -664,7 +803,9 @@ export function PracticeSessionRunner({
           pill={
             <>
               <Award className="size-3.5 text-emerald-600" />
-              <span>Hoàn thành {entries.length} câu</span>
+              <span>
+                Hoàn thành {entries.length}/{questions.length} câu
+              </span>
             </>
           }
           action={
@@ -686,7 +827,7 @@ export function PracticeSessionRunner({
                 max={9}
                 size={168}
                 strokeWidth={14}
-                label="IELTS Band / 9.0"
+                label={bandLabel}
               />
               <div className="mt-3 inline-flex flex-col items-center rounded-lg border border-blue-200 bg-blue-50 px-4 py-2">
                 <span className="text-[10px] font-semibold uppercase text-blue-700">
@@ -779,6 +920,78 @@ export function PracticeSessionRunner({
     );
   }
 
+  // EXAM RETRY SCREEN (Audio retained in memory; never silently assign 1.0 on server/network errors)
+  if (phase === 'exam_retry') {
+    const okCount = Object.keys(examSucceededMap).length;
+    return (
+      <div className="section-card mx-auto mt-8 max-w-2xl p-6 sm:p-8 space-y-5">
+        <div className="flex items-start gap-3">
+          <div className="flex size-12 shrink-0 items-center justify-center rounded-xl border border-amber-200 bg-amber-50 text-amber-700">
+            <AlertTriangle className="size-6" />
+          </div>
+          <div>
+            <h3 className="text-lg font-bold text-slate-900">
+              {examFailedItems.length > 0
+                ? `Có ${examFailedItems.length} câu chưa chấm xong`
+                : 'Chưa lưu được kết quả bài thi'}
+            </h3>
+            <p className="mt-1 text-sm text-slate-600">
+              Bản ghi âm của bạn vẫn được giữ nguyên trong trình duyệt ({okCount}/{questions.length} câu đã chấm xong).
+              Hệ thống không tự chấm 1.0 điểm oan — hãy bấm <strong>Chấm lại câu lỗi</strong> hoặc hủy lượt thi để không bị tính lượt làm bài.
+            </p>
+          </div>
+        </div>
+
+        {examSaveError && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+            Lỗi lưu kết quả: {examSaveError}
+          </div>
+        )}
+
+        {examFailedItems.length > 0 && (
+          <div className="space-y-2 max-h-60 overflow-y-auto">
+            {examFailedItems.map((item, idx) => (
+              <div
+                key={item.question.id}
+                className="rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-2.5 text-xs space-y-1"
+              >
+                <div className="font-semibold text-slate-900">
+                  Câu {item.question.order_num || idx + 1}: {item.question.question_text}
+                </div>
+                <div className="text-rose-700">{item.error}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 pt-4">
+          <button
+            type="button"
+            disabled={retryingExamFailed}
+            onClick={() => void handleCancelExamAndExit()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+          >
+            <Trash2 className="size-3.5" />
+            Hủy lượt thi (không tính lần làm bài)
+          </button>
+          <button
+            type="button"
+            disabled={retryingExamFailed}
+            onClick={() => void handleRetryExamFailed()}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {retryingExamFailed ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <RotateCcw className="size-3.5" />
+            )}
+            Chấm lại câu lỗi
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // =========================================================================
   // ACTIVE EXAM RUNNER
   // =========================================================================
@@ -802,18 +1015,20 @@ export function PracticeSessionRunner({
           <div className="flex flex-wrap justify-center gap-3 pt-2">
             <button
               type="button"
+              disabled={startingExam}
               onClick={onExit}
-              className="rounded-lg border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors duration-150"
+              className="rounded-lg border border-slate-200 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors duration-150"
             >
               Quay lại
             </button>
             <button
               type="button"
-              onClick={handleStartExam}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-6 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 transition-colors duration-150"
+              disabled={startingExam}
+              onClick={() => void handleStartExam()}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-6 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors duration-150"
             >
-              <Play className="size-4" />
-              Bắt đầu Thi Ngay
+              {startingExam ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
+              {startingExam ? 'Đang khởi tạo...' : 'Bắt đầu Thi Ngay'}
             </button>
           </div>
         </div>
@@ -921,7 +1136,7 @@ export function PracticeSessionRunner({
         >
           <div className="space-y-4 text-sm text-slate-600">
             <p>
-              Thoát giữa giờ sẽ hủy bài thi thử hiện tại và các câu chưa tổng hợp sẽ không được lưu. Bạn vẫn muốn thoát?
+              Thoát giữa giờ sẽ hủy lượt thi hiện tại và không tính vào số lần làm bài. Bạn vẫn muốn thoát?
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -933,11 +1148,7 @@ export function PracticeSessionRunner({
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setExamExitConfirmOpen(false);
-                  stopRecorderAndStream();
-                  onExit();
-                }}
+                onClick={() => void handleCancelExamAndExit()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
               >
                 Xác nhận thoát
@@ -953,6 +1164,9 @@ export function PracticeSessionRunner({
   // ACTIVE PRACTICE RUNNER (HABLAYA VOICE STUDIO LAYOUT)
   // =========================================================================
   const answeredCount = Object.keys(answersMap).length;
+  const canFinishPractice = isMandatoryAssignment
+    ? answeredCount >= questions.length
+    : answeredCount >= 1;
   const aiFeedback = currentSavedAnswer?.result_json?.llm_eval;
   const otfTips = currentSavedAnswer?.result_json?.overall_transformer_feedback?.tips || [];
   const grammarErrors = aiFeedback?.grammar_errors || [];
@@ -1003,8 +1217,13 @@ export function PracticeSessionRunner({
             </button>
             <button
               type="button"
-              disabled={answeredCount === 0 || finishingSession || submittingAnswer || recording}
+              disabled={!canFinishPractice || finishingSession || submittingAnswer || recording}
               onClick={handleFinishPractice}
+              title={
+                isMandatoryAssignment && answeredCount < questions.length
+                  ? `Bài tập lớp yêu cầu hoàn thành đủ ${questions.length} câu trước khi nộp`
+                  : undefined
+              }
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-45 transition-colors duration-150"
             >
               {finishingSession ? (
@@ -1017,6 +1236,16 @@ export function PracticeSessionRunner({
           </div>
         }
       />
+
+      {isMandatoryAssignment && answeredCount < questions.length && (
+        <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-900">
+          <AlertCircle className="size-4 shrink-0 text-amber-600" />
+          <span>
+            Đây là bài tập được giao: bạn cần chấm đủ <strong>{questions.length}</strong> câu trước khi bấm{' '}
+            <strong>Hoàn tất bài</strong> (hoặc bấm <strong>Lưu nháp</strong> để làm tiếp sau).
+          </span>
+        </div>
+      )}
 
       {/* Question Pill Strip + Progress Bar */}
       <div className="space-y-2.5">
@@ -1201,7 +1430,7 @@ export function PracticeSessionRunner({
                 max={9}
                 size={168}
                 strokeWidth={14}
-                label="IELTS Band / 9.0"
+                label={bandLabel}
                 sublabel={
                   submittingAnswer
                     ? 'Đang phân tích phát âm, ngữ điệu và ngữ pháp...'

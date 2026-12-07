@@ -45,12 +45,12 @@ export function InactiveAccountGate({
         <h2 className="text-xl sm:text-2xl font-bold text-slate-900 text-balance">
           {isSuspended
             ? 'Tài khoản đang bị tạm khóa'
-            : 'Tài khoản Giáo viên đang chờ phê duyệt'}
+            : 'Tài khoản đang chờ kích hoạt'}
         </h2>
         <p className="mx-auto max-w-lg text-sm leading-relaxed text-slate-600 text-pretty">
           {isSuspended
             ? 'Tài khoản của bạn hiện bị khóa quyền truy cập hệ thống. Vui lòng liên hệ Quản trị viên để được hỗ trợ.'
-            : `Xin chào ${profile.full_name}, yêu cầu đăng ký vai trò Giáo viên của bạn đã được ghi nhận. Sau khi Quản trị viên phê duyệt, bạn có thể truy cập đầy đủ công cụ quản lý lớp học, bộ đề và chấm điểm.`}
+            : `Xin chào ${profile.full_name}, tài khoản của bạn đã được khởi tạo trên hệ thống nhưng hiện đang ở trạng thái chờ kích hoạt. Vui lòng liên hệ Quản trị viên để kích hoạt quyền truy cập đầy đủ.`}
         </p>
       </div>
 
@@ -66,7 +66,7 @@ export function InactiveAccountGate({
         <div className="flex justify-between">
           <span className="text-slate-500">Trạng thái:</span>
           <span className={isSuspended ? 'font-bold text-rose-600' : 'font-bold text-amber-600'}>
-            {isSuspended ? 'Tạm khóa' : 'Chờ duyệt'}
+            {isSuspended ? 'Tạm khóa' : 'Chờ kích hoạt'}
           </span>
         </div>
       </div>

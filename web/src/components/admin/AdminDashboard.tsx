@@ -850,17 +850,31 @@ export function AdminDashboard({
               </div>
             </div>
 
-            <div className="section-card card-interactive flex items-center gap-3.5 !p-4">
-              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-amber-50 text-amber-600">
-                <UserCheck className="h-5 w-5" />
-              </div>
-              <div>
-                <div className="text-2xl font-extrabold text-amber-600 tabular-nums">
-                  {overviewStats?.pendingTeacherCount ?? 0}
+            {(overviewStats?.pendingTeacherCount ?? 0) > 0 ? (
+              <div className="section-card card-interactive flex items-center gap-3.5 !p-4">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-amber-50 text-amber-600">
+                  <UserCheck className="h-5 w-5" />
                 </div>
-                <div className="text-xs font-medium text-slate-500">GV chờ duyệt</div>
+                <div>
+                  <div className="text-2xl font-extrabold text-amber-600 tabular-nums">
+                    {overviewStats?.pendingTeacherCount ?? 0}
+                  </div>
+                  <div className="text-xs font-medium text-slate-500">Tài khoản chờ kích hoạt</div>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="section-card card-interactive flex items-center gap-3.5 !p-4">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
+                  <School className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="text-2xl font-extrabold text-emerald-700 tabular-nums">
+                    {overviewStats?.activeClassCount ?? 0}
+                  </div>
+                  <div className="text-xs font-medium text-slate-500">Lớp đang hoạt động</div>
+                </div>
+              </div>
+            )}
 
             <div className="section-card card-interactive flex items-center gap-3.5 !p-4">
               <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-sky-50 text-sky-600">
@@ -1012,7 +1026,7 @@ export function AdminDashboard({
                 <h3 className="flex items-center gap-2 text-base font-bold text-slate-900">
                   <UserPlus className="h-5 w-5 text-blue-600" />
                   {pendingTeachers.length > 0
-                    ? `Tài khoản chờ duyệt (${overviewStats?.pendingTeacherCount ?? 0})`
+                    ? `Tài khoản chờ kích hoạt (${overviewStats?.pendingTeacherCount ?? 0})`
                     : 'Cấp tài khoản & Quản lý Lớp học'}
                 </h3>
                 <button
@@ -2345,11 +2359,11 @@ export function AdminDashboard({
               Đường dẫn kết nối hệ thống chấm điểm
             </label>
             <input
-              type="url"
+              type="text"
               required
               value={gpuUrlDraft}
               onChange={(e) => setGpuUrlDraft(e.target.value)}
-              placeholder="https://..."
+              placeholder="/gpu hoặc http://127.0.0.1:8000"
               className="w-full rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none"
             />
           </div>

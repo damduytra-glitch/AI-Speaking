@@ -1,22 +1,17 @@
-"""FastAPI backend for SpeakAI pronunciation assessment.
-
-When running on Kaggle: pipeline and extract_embedder are expected to be defined
-in the notebook's global scope BEFORE this file is executed (%run or exec).
-
-When running standalone: those globals must be defined or the relevant
-endpoints will return a 503 error.
-"""
+"""FastAPI local AI backend for SpeakAI pronunciation assessment, speaker diarization, and classroom EN/VI analysis."""
 
 from __future__ import annotations
 
 import base64
-import builtins
+from contextlib import asynccontextmanager
 import hashlib
+import hmac
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -43,7 +38,7 @@ except Exception:
     pass
 import requests
 import uvicorn
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -52,106 +47,78 @@ from fastapi.staticfiles import StaticFiles
 from env_config import (
     DEFAULT_LLM_ENDPOINT,
     DEFAULT_LLM_MODEL,
+    get_database_url,
+    get_jwt_secret,
     get_llm_api_key,
-    get_supabase_config,
-    get_supabase_service_config,
     load_project_env,
 )
 
 load_project_env()
 
-AUDIO_TEMP_DIR = "/tmp/SpeakAI_Audio"
+AUDIO_TEMP_DIR = os.getenv("SPEAKAI_AUDIO_TEMP_DIR") or str(Path(tempfile.gettempdir()) / "SpeakAI_Audio")
 MAX_TASK_HISTORY = 100
+LOCAL_API_URL = (os.getenv("SPEAKAI_API_URL") or "http://127.0.0.1:8000").strip().rstrip("/") or "http://127.0.0.1:8000"
 
 
-# ── Cloudflare Tunnel ──────────────────────────────────────────────────
-def start_cloudflare_tunnel(port: int = 8000, timeout_sec: float = 35.0) -> Optional[str]:
-    """Start a Cloudflare Quick Tunnel, return the public URL, and drain stdout."""
-    print("Starting Cloudflare Quick Tunnel...")
-    cmd = ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}"]
-    try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-    except FileNotFoundError:
-        print("❌ cloudflared not found. Skipping tunnel.")
-        return None
-
-    url_holder: list[str] = []
-    found_event = threading.Event()
-
-    def _reader() -> None:
-        stream = process.stdout
-        if stream is None:
-            found_event.set()
-            return
-        try:
-            while True:
-                line = stream.readline()
-                if not line:
-                    break
-                if not url_holder:
-                    match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                    if match:
-                        url_holder.append(match.group(0))
-                        found_event.set()
-        except Exception:
-            pass
-        finally:
-            found_event.set()
-            try:
-                stream.close()
-            except Exception:
-                pass
-
-    reader_thread = threading.Thread(target=_reader, daemon=True)
-    reader_thread.start()
-    found_event.wait(timeout=timeout_sec)
-
-    url = url_holder[0] if url_holder else None
-    if url is None and process.poll() is None:
-        try:
-            process.terminate()
-        except Exception:
-            pass
-    return url
+def _parse_cors_origins() -> tuple[list[str], bool]:
+    """Parse comma-separated CORS_ALLOWED_ORIGINS safely for Starlette CORSMiddleware."""
+    raw = (os.getenv("CORS_ALLOWED_ORIGINS") or "").strip()
+    if not raw:
+        return [
+            "http://localhost",
+            "http://127.0.0.1",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ], True
+    if raw == "*":
+        return ["*"], False
+    origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+    return origins or ["http://localhost", "http://127.0.0.1"], True
 
 
-def _update_supabase_url(public_url: str) -> None:
-    """Push the tunnel URL to Supabase global_settings."""
-    supabase_url, key = get_supabase_service_config()
-    if not key:
-        supabase_url, key = get_supabase_config()
-
-    if not supabase_url or not key:
-        print("⚠️ Thiếu SUPABASE_URL hoặc SUPABASE_ANON_KEY — bỏ qua cập nhật Supabase.")
+def _cleanup_stale_audio_temp(max_age_sec: int = 86400) -> None:
+    """Remove leftover temporary audio files/directories older than max_age_sec on startup."""
+    now = time.time()
+    temp_root = Path(AUDIO_TEMP_DIR)
+    if not temp_root.is_dir():
         return
-
-    try:
-        r = requests.patch(
-            f"{supabase_url}/rest/v1/global_settings?id=eq.1",
-            headers={
-                "apikey": key,
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-                "Prefer": "return=minimal",
-            },
-            json={"api_url": public_url},
-            timeout=10,
-        )
-        if r.status_code in (200, 204):
-            print("✅ Đã tự động cập nhật API URL lên Supabase!")
-        else:
-            print(f"❌ Lỗi cập nhật Supabase: {r.text}")
-    except Exception as e:
-        print(f"❌ Lỗi cập nhật Supabase: {e}")
+    for entry in temp_root.iterdir():
+        try:
+            age = now - entry.stat().st_mtime
+            if age < max_age_sec:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-# ── Supabase JWT Verification & RBAC Cache ─────────────────────────────
+# ── Local AI Runtime State ─────────────────────────────────────────────
+_runtime_lock = threading.Lock()
+_runtime_pipeline = None
+_runtime_embedder = None
+_runtime_classroom_analyzer = None
+
+
+def _initialize_local_runtime():
+    """Initialize SpeakingPipeline and shared ERes2NetEmbedder once for local FastAPI serving."""
+    global _runtime_pipeline, _runtime_embedder, _runtime_classroom_analyzer
+    if _runtime_pipeline is not None and _runtime_embedder is not None:
+        return _runtime_pipeline
+    with _runtime_lock:
+        if _runtime_pipeline is None:
+            from infer.pipeline import SpeakingPipeline
+
+            print("🚀 [Startup] Đang khởi tạo SpeakAI Local Pipeline...", flush=True)
+            _runtime_pipeline = SpeakingPipeline()
+            _runtime_embedder = _runtime_pipeline.diarizer.embedder
+            print("✅ [Startup] SpeakAI Local Pipeline & ERes2NetEmbedder sẵn sàng!", flush=True)
+    return _runtime_pipeline
+
+
+# ── Local JWT Verification & PostgreSQL RBAC Cache ─────────────────────
 AUTH_CACHE_TTL_SEC = 60.0
 _AUTH_CACHE: dict[str, tuple[float, dict]] = {}
 _auth_cache_lock = threading.Lock()
@@ -163,13 +130,24 @@ def clear_auth_cache() -> None:
         _AUTH_CACHE.clear()
 
 
-def _decode_jwt_unverified(token: str) -> dict:
-    """Decode Supabase JWT payload without network dependency (standalone/Kaggle worker)."""
+def _verify_and_decode_jwt(token: str) -> dict:
+    """Verify HS256 JWT issued by SpeakAI web server using shared JWT_SECRET."""
     try:
         parts = token.split(".")
         if len(parts) != 3:
             return {}
-        padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        header_b64, payload_b64, sig_b64 = parts
+        secret = get_jwt_secret()
+        expected = base64.urlsafe_b64encode(
+            hmac.new(
+                secret.encode("utf-8"),
+                f"{header_b64}.{payload_b64}".encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected):
+            return {}
+        padded = payload_b64 + "=" * ((4 - len(payload_b64) % 4) % 4)
         raw = base64.urlsafe_b64decode(padded.encode("ascii"))
         return json.loads(raw.decode("utf-8"))
     except Exception:
@@ -177,43 +155,37 @@ def _decode_jwt_unverified(token: str) -> dict:
 
 
 def _extract_candidate_role(payload: dict, client_role: Optional[str] = None) -> str:
-    """Safely extract or infer user role (admin | teacher | student) from token claims or headers."""
-    user_meta = payload.get("user_metadata") or {}
-    app_meta = payload.get("app_metadata") or {}
-
-    # Check if client passed an explicit valid role header
+    """Safely extract or infer user role (admin | teacher | student) from token claims."""
+    raw_role = str(payload.get("role") or "").strip().lower()
+    if raw_role in ("admin", "teacher", "student"):
+        return raw_role
     if client_role:
         c = str(client_role).strip().lower()
         if c in ("admin", "teacher", "student"):
             return c
-
-    # Check if role is present in metadata
-    for candidate in (user_meta.get("role"), app_meta.get("role")):
-        if candidate:
-            c = str(candidate).strip().lower()
-            if c in ("admin", "teacher", "student"):
-                return c
-
-    # In Supabase JWTs, payload["role"] is always "authenticated"
-    raw_role = str(payload.get("role") or "").strip().lower()
-    if raw_role in ("admin", "teacher", "student"):
-        return raw_role
-
-    # If the user has a valid Supabase authenticated JWT, allow teacher in standalone worker
-    if raw_role == "authenticated" or payload.get("aud") == "authenticated":
-        if client_role and str(client_role).strip().lower() in ("admin", "teacher"):
-            return str(client_role).strip().lower()
-        return "teacher"
-
     return "student"
 
 
-def _verify_supabase_jwt(token: str, client_role: Optional[str] = None) -> dict:
-    """Verify Supabase access token and load caller's role + status.
+def _query_pg_one(sql: str, params: tuple = ()) -> Optional[dict]:
+    """Run a quick read query against PostgreSQL when DATABASE_URL is configured."""
+    db_url = get_database_url()
+    if not db_url:
+        return None
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
 
-    If backend is running without Supabase credentials (e.g. standalone Kaggle worker),
-    directly decodes verified JWT claims passed by the frontend.
-    """
+        with psycopg.connect(db_url, connect_timeout=5, row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                row = cur.fetchone()
+                return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def _verify_local_jwt(token: str, client_role: Optional[str] = None) -> dict:
+    """Verify HS256 access token and load caller's role + active status from PostgreSQL."""
     token_hash = hashlib.sha256(f"{token}:{client_role}".encode("utf-8")).hexdigest()
     now = time.time()
     with _auth_cache_lock:
@@ -221,112 +193,41 @@ def _verify_supabase_jwt(token: str, client_role: Optional[str] = None) -> dict:
         if cached and (now - cached[0]) < AUTH_CACHE_TTL_SEC:
             return dict(cached[1])
 
-    supabase_url, supabase_anon_key = get_supabase_config()
-    svc_url, service_key = get_supabase_service_config()
-    base_url = svc_url or supabase_url
-
-    # Standalone fallback: when Supabase URL/key is not set on the GPU worker
-    if not base_url or not (supabase_anon_key or service_key):
-        payload = _decode_jwt_unverified(token)
-        if not payload:
-            raise HTTPException(status_code=401, detail="Token xác thực không hợp lệ.")
-        exp = payload.get("exp")
-        if exp and now > float(exp):
-            raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn.")
-        uid = str(payload.get("sub") or "").strip()
-        if not uid:
-            raise HTTPException(status_code=401, detail="Không xác định được danh tính tài khoản.")
-        role = _extract_candidate_role(payload, client_role=client_role)
-        verified = {
-            "id": uid,
-            "role": role,
-            "status": "active",
-            "email": payload.get("email") or "",
-            "token": token,
-        }
-        with _auth_cache_lock:
-            _AUTH_CACHE[token_hash] = (now, dict(verified))
-        return verified
-
-    auth_apikey = supabase_anon_key or service_key
-    try:
-        user_resp = requests.get(
-            f"{base_url}/auth/v1/user",
-            headers={
-                "apikey": auth_apikey,
-                "Authorization": f"Bearer {token}",
-            },
-            timeout=10,
-        )
-    except Exception as exc:
-        # If Supabase Auth endpoint is unreachable from worker, fallback to claims
-        payload = _decode_jwt_unverified(token)
-        if payload and payload.get("sub"):
-            exp = payload.get("exp")
-            if exp and now > float(exp):
-                raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn.")
-            role = _extract_candidate_role(payload, client_role=client_role)
-            verified = {
-                "id": str(payload.get("sub")).strip(),
-                "role": role,
-                "status": "active",
-                "email": payload.get("email") or "",
-                "token": token,
-            }
-            with _auth_cache_lock:
-                _AUTH_CACHE[token_hash] = (now, dict(verified))
-            return verified
-        raise HTTPException(status_code=502, detail=f"Không thể kết nối Supabase Auth: {exc}")
-
-    if user_resp.status_code != 200:
+    payload = _verify_and_decode_jwt(token)
+    if not payload:
         raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn.")
 
-    try:
-        user_data = user_resp.json()
-    except ValueError:
-        user_data = {}
+    exp = payload.get("exp")
+    if exp and now > float(exp):
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập đã hết hạn.")
 
-    uid = str(user_data.get("id") or "").strip()
+    uid = str(payload.get("sub") or "").strip()
     if not uid:
         raise HTTPException(status_code=401, detail="Không xác định được danh tính tài khoản.")
 
-    prof_apikey = service_key or auth_apikey
-    prof_bearer = service_key or token
-    try:
-        prof_resp = requests.get(
-            f"{base_url}/rest/v1/profiles",
-            params={
-                "id": f"eq.{uid}",
-                "select": "id,role,status,email",
-                "limit": "1",
-            },
-            headers={
-                "apikey": prof_apikey,
-                "Authorization": f"Bearer {prof_bearer}",
-            },
-            timeout=10,
+    db_url = get_database_url()
+    profile = (
+        _query_pg_one(
+            "SELECT id, role, status, email FROM public.profiles WHERE id = %s LIMIT 1",
+            (uid,),
         )
-    except Exception:
-        prof_resp = None
+        if db_url
+        else None
+    )
 
-    profile = None
-    if prof_resp is not None and prof_resp.status_code == 200:
-        try:
-            rows = prof_resp.json()
-            profile = rows[0] if isinstance(rows, list) and rows else None
-        except ValueError:
-            profile = None
+    if db_url and profile is None:
+        raise HTTPException(status_code=401, detail="Tài khoản không tồn tại trong hệ thống.")
 
-    # Determine user role from DB profile or user_metadata / client_role
-    if profile and profile.get("role") and str(profile.get("role")).strip().lower() in ("admin", "teacher", "student"):
-        role = str(profile.get("role")).strip().lower()
-    else:
-        role = _extract_candidate_role(user_data, client_role=client_role)
+    role = (
+        str(profile.get("role")).strip().lower()
+        if profile and str(profile.get("role") or "").strip().lower() in ("admin", "teacher", "student")
+        else _extract_candidate_role(payload, client_role=client_role)
+    )
 
     status = str((profile.get("status") if profile else "active") or "active").strip().lower()
     if status != "active":
         msg = (
-            "Tài khoản Giáo viên đang chờ Quản trị viên phê duyệt."
+            "Tài khoản hiện đang chờ kích hoạt."
             if status == "pending"
             else "Tài khoản của bạn hiện đang bị tạm khóa."
         )
@@ -336,7 +237,7 @@ def _verify_supabase_jwt(token: str, client_role: Optional[str] = None) -> dict:
         "id": uid,
         "role": role,
         "status": status,
-        "email": (profile.get("email") if profile else user_data.get("email")) or "",
+        "email": (profile.get("email") if profile else payload.get("email")) or "",
         "token": token,
     }
     with _auth_cache_lock:
@@ -347,20 +248,32 @@ def _verify_supabase_jwt(token: str, client_role: Optional[str] = None) -> dict:
 def require_active_user(
     authorization: Optional[str] = Header(None),
     x_user_role: Optional[str] = Header(None),
+    speakai_token: Optional[str] = Cookie(default=None),
 ) -> dict:
-    """FastAPI dependency requiring an active, authenticated Supabase user."""
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Thiếu Authorization Bearer JWT.")
-    token = authorization.split(" ", 1)[1].strip()
+    """FastAPI dependency requiring an active, authenticated user via Bearer JWT or auth cookie."""
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+    elif speakai_token:
+        token = str(speakai_token).strip()
+
     if not token:
-        raise HTTPException(status_code=401, detail="Token xác thực không hợp lệ.")
-    return _verify_supabase_jwt(token, client_role=x_user_role)
+        raise HTTPException(status_code=401, detail="Thiếu Authorization Bearer JWT.")
+    return _verify_local_jwt(token, client_role=x_user_role)
 
 
-# ── Resolve globals from notebook context ──────────────────────────────
-def _get_global(name: str):
-    """Resolve a global defined in the notebook context (builtins or globals)."""
-    return getattr(builtins, name, None) or globals().get(name)
+def _get_runtime_pipeline():
+    if _runtime_pipeline is None:
+        return _initialize_local_runtime()
+    return _runtime_pipeline
+
+
+def _get_runtime_embedder():
+    global _runtime_embedder
+    if _runtime_embedder is None:
+        pipe = _get_runtime_pipeline()
+        _runtime_embedder = pipe.diarizer.embedder
+    return _runtime_embedder
 
 
 # ── Audio & Task Helpers ───────────────────────────────────────────────
@@ -420,14 +333,23 @@ def _parse_embedding_json(emb_json: Optional[str]):
 
 
 # ── FastAPI App ────────────────────────────────────────────────────────
-PUBLIC_URL = None
+PUBLIC_URL = LOCAL_API_URL
 SERVER_START_TIME = time.time()
 
-app = FastAPI()
+
+@asynccontextmanager
+async def _lifespan(fastapi_app: FastAPI):
+    _cleanup_stale_audio_temp()
+    _initialize_local_runtime()
+    yield
+
+
+app = FastAPI(lifespan=_lifespan)
+_cors_origins, _cors_credentials = _parse_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -445,24 +367,20 @@ _gpu_queue_count = 0
 
 
 def _resolve_classroom_analyzer():
-    """Build or reuse diarization-free ClassroomLanguageAnalyzer sharing Whisper Large-v3-Turbo."""
-    custom = _get_global("classroom_analyzer")
-    if custom is not None:
-        return custom
+    """Build or reuse ClassroomLanguageAnalyzer sharing Whisper Large-v3-Turbo."""
+    global _runtime_classroom_analyzer
+    if _runtime_classroom_analyzer is not None:
+        return _runtime_classroom_analyzer
 
     import infer.transcribe as transcribe_mod
     from classroom_lang.analyzer import ClassroomLanguageAnalyzer
 
-    pipe = _get_global("pipeline")
+    pipe = _get_runtime_pipeline()
     transcriber = transcribe_mod._transcriber
     if transcriber is None or not isinstance(transcriber, transcribe_mod.WhisperTranscriber):
         base_asr = dict(getattr(pipe, "_asr_cfg", None) or {})
-        base_asr["engine"] = "whisper"
-        base_asr["model_name"] = (
-            base_asr.get("model_name")
-            if base_asr.get("model_name") and "whisper" in str(base_asr.get("model_name")).lower()
-            else "openai/whisper-large-v3-turbo"
-        )
+        base_asr["engine"] = "faster-whisper"
+        base_asr["model_name"] = base_asr.get("model_name") or "large-v3-turbo"
         base_asr["language"] = "auto"
         base_asr["allowed_languages"] = ["en", "vi"]
         transcriber = transcribe_mod.WhisperTranscriber(
@@ -470,11 +388,13 @@ def _resolve_classroom_analyzer():
             language="auto",
             device=base_asr.get("device"),
             torch_dtype=base_asr.get("torch_dtype", "float16"),
+            compute_type=base_asr.get("compute_type", "auto"),
             asr_config=base_asr,
             allowed_languages=["en", "vi"],
         )
 
-    return ClassroomLanguageAnalyzer(transcriber=transcriber)
+    _runtime_classroom_analyzer = ClassroomLanguageAnalyzer(transcriber=transcriber)
+    return _runtime_classroom_analyzer
 
 
 def _enqueue_assessment(
@@ -538,13 +458,12 @@ def extract_embedding_api(
 ):
     raw_audio_path = None
     audio_path = None
+    pipe = None
+    _gpu_semaphore.acquire()
     try:
-        embedder = _get_global("extract_embedder")
-        if embedder is None:
-            return JSONResponse(
-                {"success": False, "error": "extract_embedder not initialized"},
-                status_code=503,
-            )
+        pipe = _get_runtime_pipeline()
+        pipe.ensure_stage("diarize")
+        embedder = _get_runtime_embedder()
 
         temp_id = str(uuid.uuid4())
         safe_name = _safe_filename(audio.filename)
@@ -589,6 +508,9 @@ def extract_embedding_api(
                     os.remove(p)
                 except OSError:
                     pass
+        if pipe is not None:
+            pipe.ensure_stage("idle")
+        _gpu_semaphore.release()
 
 
 @app.post("/assess_start")
@@ -784,12 +706,9 @@ def process_assessment(
     if gpu_wait_time > 0.5:
         print(f"[Queue] Task {task_id[:8]} đã chờ GPU {gpu_wait_time:.1f}s")
 
+    pipe = None
     try:
-        pipe = _get_global("pipeline")
-        if pipe is None:
-            tasks[task_id]["status"] = "error"
-            tasks[task_id]["error"] = "pipeline not initialized"
-            return
+        pipe = _get_runtime_pipeline()
 
         if not diarize:
             if task_type == "read_aloud" and reference_text:
@@ -837,6 +756,8 @@ def process_assessment(
             single_split_dir = Path(conv_path).parent / f"{Path(conv_path).stem}_single_split"
             if single_split_dir.exists():
                 shutil.rmtree(single_split_dir, ignore_errors=True)
+        if pipe is not None:
+            pipe.ensure_stage("idle")
         _gpu_active_task = None
         _gpu_semaphore.release()
         try:
@@ -868,7 +789,7 @@ def classroom_analyze_start_api(
     user: dict = Depends(require_active_user),
 ):
     """Analyze a full classroom recording without diarization:
-    Audio -> Whisper (Word Timestamps) -> Lingua (EN/VI) -> Time Grouping -> Language Timeline."""
+    Audio -> DeepFilterNet3 -> RmsVad Speech Gate -> Whisper 1-Step Acoustic LID (EN/VI/Silence)."""
     role = user.get("role")
     if role not in ("admin", "teacher", "authenticated"):
         return JSONResponse(
@@ -932,7 +853,10 @@ def process_classroom_analysis(
     _gpu_active_task = task_id
     _gpu_queue_count = max(0, _gpu_queue_count - 1)
 
+    pipe = None
     try:
+        pipe = _get_runtime_pipeline()
+        pipe.ensure_stage("asr")
         analyzer = _resolve_classroom_analyzer()
         result = analyzer.analyze(
             conv_path,
@@ -955,6 +879,8 @@ def process_classroom_analysis(
                 os.remove(conv_path)
             except OSError:
                 pass
+        if pipe is not None:
+            pipe.ensure_stage("idle")
         _gpu_active_task = None
         _gpu_semaphore.release()
         try:
@@ -968,7 +894,7 @@ def process_classroom_analysis(
 
 @app.get("/classroom_status/{task_id}")
 def classroom_status(task_id: str, user: dict = Depends(require_active_user)):
-    if user.get("role") not in ("admin", "teacher"):
+    if user.get("role") not in ("admin", "teacher", "authenticated"):
         return JSONResponse({"success": False, "error": "Không có quyền truy cập tác vụ phân tích lớp học."}, status_code=403)
     with _tasks_lock:
         task = tasks.get(task_id)
@@ -999,30 +925,9 @@ async def ai_eval_proxy_api(request: Request, user: dict = Depends(require_activ
     if action == "eval_conversation" and role not in ("teacher", "admin"):
         return JSONResponse({"success": False, "error": "Chỉ Giáo viên hoặc Quản trị viên mới được đánh giá hội thoại 1-1."}, status_code=403)
 
-    supabase_url, anon_key = get_supabase_config()
-    svc_url, service_key = get_supabase_service_config()
-    base_url = svc_url or supabase_url
-    gs_row = None
-
-    if base_url and (service_key or (role == "admin" and user.get("token"))):
-        hdr_apikey = service_key or anon_key
-        hdr_bearer = service_key or user.get("token")
-        try:
-            gs_resp = requests.get(
-                f"{base_url}/rest/v1/global_settings",
-                params={
-                    "id": "eq.1",
-                    "select": "llm_api_key,llm_api_url,llm_model",
-                    "limit": "1",
-                },
-                headers={"apikey": hdr_apikey, "Authorization": f"Bearer {hdr_bearer}"},
-                timeout=10,
-            )
-            if gs_resp.status_code == 200:
-                rows = gs_resp.json()
-                gs_row = rows[0] if isinstance(rows, list) and rows else None
-        except Exception:
-            gs_row = None
+    gs_row = _query_pg_one(
+        "SELECT llm_api_key, llm_api_url, llm_model FROM public.global_settings WHERE id = 1 LIMIT 1",
+    )
 
     endpoint = str(
         (gs_row or {}).get("llm_api_url")
@@ -1107,10 +1012,10 @@ async def ai_eval_proxy_api(request: Request, user: dict = Depends(require_activ
                 "model": model,
                 "messages": safe_messages,
                 "temperature": temp_val,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "enable_thinking": False,
             },
-            timeout=45,
+            timeout=60,
         )
         if not upstream_resp.ok:
             return JSONResponse(
@@ -1149,6 +1054,8 @@ def health_check():
 
     return JSONResponse({
         "status": "healthy",
+        "models_ready": _runtime_pipeline is not None,
+        "low_vram": getattr(_runtime_pipeline, "_low_vram", False) if _runtime_pipeline is not None else False,
         "uptime_sec": round(uptime_sec, 1),
         "uptime_human": f"{int(uptime_sec // 3600)}h {int((uptime_sec % 3600) // 60)}m",
         "gpu": gpu_info,
@@ -1162,44 +1069,8 @@ def health_check():
 
 
 if __name__ == "__main__":
-    import asyncio
-
-    PUBLIC_URL = start_cloudflare_tunnel(8000)
-    if PUBLIC_URL:
-        _sb_u, _sb_k = get_supabase_service_config()
-        if not _sb_k:
-            _sb_u, _sb_k = get_supabase_config()
-        if _sb_u and _sb_k:
-            _update_supabase_url(PUBLIC_URL)
-        print("\n" + "=" * 80)
-        print(f"🚀 API IS LIVE AT: {PUBLIC_URL}")
-        print("👉 Hãy sao chép URL trên và dán vào: Trang Quản trị (Admin) > Cài đặt hệ thống > Kết nối GPU")
-        print("=" * 80 + "\n")
-    else:
-        print("⚠️ Running without Cloudflare tunnel (localhost only)")
-
-    is_in_notebook = False
-    try:
-        loop = asyncio.get_running_loop()
-        if loop and loop.is_running():
-            is_in_notebook = True
-    except RuntimeError:
-        is_in_notebook = False
-
-    if is_in_notebook:
-        print("⚡ Phát hiện môi trường Jupyter / Kaggle (active event loop).")
-        print(f"🚀 Đang khởi chạy Uvicorn trong background thread trên cổng 8000 (Public: {PUBLIC_URL})...")
-        config = uvicorn.Config(app=app, host="0.0.0.0", port=8000, log_level="info")
-        server = uvicorn.Server(config)
-        server_thread = threading.Thread(target=server.run, daemon=True)
-        server_thread.start()
-        print("✅ FastAPI Server đang chạy! Nhấn nút Stop / Interrupt cell để dừng.")
-        try:
-            while server_thread.is_alive():
-                time.sleep(1)
-        except KeyboardInterrupt:
-            print("\nĐang tắt FastAPI Server...")
-            server.should_exit = True
-            server_thread.join(timeout=5)
-    else:
-        uvicorn.run(app, host="0.0.0.0", port=8000)
+    port = int(os.getenv("SPEAKAI_PORT", "8000"))
+    host = os.getenv("SPEAKAI_HOST", "0.0.0.0")
+    PUBLIC_URL = (os.getenv("SPEAKAI_API_URL") or f"http://127.0.0.1:{port}").strip().rstrip("/")
+    print(f"🚀 SpeakAI Local AI Backend: http://127.0.0.1:{port}")
+    uvicorn.run(app, host=host, port=port)
